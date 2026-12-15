@@ -34,7 +34,7 @@ jobs:
           path: base
       - uses: actions/checkout@v4
         with:
-          repository: dannicolau7/ai-testing-agent
+          repository: graftonverification/ai-testing-agent
           path: tool
       - uses: actions/setup-python@v5
         with:
