@@ -2,7 +2,7 @@
 
 Autonomous pytest generation from requirements documents and OpenAPI specs.
 
-[![Tests](https://github.com/dannicolau7/ai-testing-agent/actions/workflows/tests.yml/badge.svg)](https://github.com/dannicolau7/ai-testing-agent/actions/workflows/tests.yml)
+[![Tests](https://github.com/graftonverification/ai-testing-agent/actions/workflows/tests.yml/badge.svg)](https://github.com/graftonverification/ai-testing-agent/actions/workflows/tests.yml)
 [![Python](https://img.shields.io/badge/python-3.9%2B-blue.svg)](https://www.python.org/downloads/)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
@@ -85,7 +85,7 @@ requirements.txt / openapi.yaml
 Requires Python 3.9+.
 
 ```bash
-git clone https://github.com/dannicolau7/ai-testing-agent.git
+git clone https://github.com/graftonverification/ai-testing-agent.git
 cd ai-testing-agent
 pip install -r requirements.txt
 

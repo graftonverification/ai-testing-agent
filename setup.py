@@ -17,7 +17,7 @@ setup(
     description="Autonomous AI agent for test automation using pytest",
     long_description=long_description,
     long_description_content_type="text/markdown",
-    url="https://github.com/dannicolau7/ai-testing-agent",
+    url="https://github.com/graftonverification/ai-testing-agent",
     py_modules=["ai_testing_agent", "cli"],
     python_requires=">=3.8",
     install_requires=[
@@ -57,7 +57,7 @@ setup(
     ],
     keywords="testing automation ai pytest agent",
     project_urls={
-        "Bug Reports": "https://github.com/dannicolau7/ai-testing-agent/issues",
-        "Source": "https://github.com/dannicolau7/ai-testing-agent",
+        "Bug Reports": "https://github.com/graftonverification/ai-testing-agent/issues",
+        "Source": "https://github.com/graftonverification/ai-testing-agent",
     },
 )
