@@ -1,0 +1,231 @@
+openapi: 3.0.3
+info:
+  title: Room booking (demonstration)
+  version: "1.0"
+  description: >
+    People book the meeting rooms of a made-up town library. Times are local to the library
+    and carry no time zone, for example 2027-03-01T10:00:00.
+
+components:
+  securitySchemes:
+    signedIn:
+      type: http
+      scheme: bearer
+      description: The access_token that POST /api/sign-in returns.
+
+  schemas:
+    NewAccount:
+      type: object
+      required: [email, name, password]
+      properties:
+        email: {type: string, format: email}
+        name: {type: string, minLength: 1}
+        password: {type: string, format: password, minLength: 8}
+    Account:
+      type: object
+      required: [id, email, name]
+      properties:
+        id: {type: integer}
+        email: {type: string, format: email}
+        name: {type: string}
+    SignIn:
+      type: object
+      required: [email, password]
+      properties:
+        email: {type: string, format: email, example: pat@example.com}
+        password: {type: string, format: password, example: demo-patron-1}
+    SignedIn:
+      type: object
+      required: [access_token, expires_at]
+      properties:
+        access_token: {type: string}
+        expires_at: {type: string, format: date-time, description: "When the token stops working, in UTC."}
+    NewRoom:
+      type: object
+      required: [name, seats]
+      properties:
+        name: {type: string, minLength: 1}
+        seats: {type: integer, minimum: 1}
+    Room:
+      type: object
+      required: [id, name, seats]
+      properties:
+        id: {type: integer}
+        name: {type: string}
+        seats: {type: integer}
+    TakenTime:
+      type: object
+      required: [starts_at, ends_at]
+      properties:
+        starts_at: {type: string, format: date-time}
+        ends_at: {type: string, format: date-time}
+    NewBooking:
+      type: object
+      required: [room_id, starts_at, ends_at, purpose]
+      properties:
+        room_id: {type: integer, minimum: 1, example: 1}
+        starts_at: {type: string, format: date-time, example: "2027-03-02T10:00:00"}
+        ends_at: {type: string, format: date-time, example: "2027-03-02T11:00:00"}
+        purpose: {type: string, minLength: 1}
+    NewTime:
+      type: object
+      required: [starts_at, ends_at]
+      properties:
+        starts_at: {type: string, format: date-time, example: "2027-03-03T10:00:00"}
+        ends_at: {type: string, format: date-time, example: "2027-03-03T11:00:00"}
+    Booking:
+      type: object
+      required: [id, room_id, starts_at, ends_at, purpose, status, booked_by]
+      properties:
+        id: {type: integer}
+        room_id: {type: integer}
+        starts_at: {type: string, format: date-time}
+        ends_at: {type: string, format: date-time}
+        purpose: {type: string}
+        status: {type: string, enum: [booked, canceled]}
+        booked_by: {type: string, format: email, description: "The email address of the person who booked."}
+
+  parameters:
+    RoomId: {name: room_id, in: path, required: true, schema: {type: integer}}
+    BookingId: {name: booking_id, in: path, required: true, schema: {type: integer}}
+
+  responses:
+    NotSignedIn: {description: The caller is not signed in.}
+    NotAllowed: {description: The caller is signed in but may not do this.}
+    NotFound: {description: There is no such room or booking.}
+    Incomplete: {description: A field is missing or not valid.}
+    AlreadyBooked: {description: The room is already booked for some of that time.}
+
+paths:
+  /api/accounts:
+    post:
+      summary: Open an account
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: "#/components/schemas/NewAccount"}}}
+      responses:
+        "201":
+          description: The account is open.
+          content: {application/json: {schema: {$ref: "#/components/schemas/Account"}}}
+        "409": {description: That email address already has an account.}
+        "422": {$ref: "#/components/responses/Incomplete"}
+
+  /api/sign-in:
+    post:
+      summary: Sign in with an email address and a password
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: "#/components/schemas/SignIn"}}}
+      responses:
+        "200":
+          description: Signed in.
+          content: {application/json: {schema: {$ref: "#/components/schemas/SignedIn"}}}
+        "401": {description: The email address and password do not match an account.}
+        "422": {$ref: "#/components/responses/Incomplete"}
+
+  /api/rooms:
+    get:
+      summary: The rooms people can book
+      responses:
+        "200":
+          description: Every room.
+          content: {application/json: {schema: {type: array, items: {$ref: "#/components/schemas/Room"}}}}
+
+  /api/rooms/{room_id}/calendar:
+    parameters: [{$ref: "#/components/parameters/RoomId"}]
+    get:
+      summary: The times a room is taken
+      responses:
+        "200":
+          description: The taken times, first to last.
+          content: {application/json: {schema: {type: array, items: {$ref: "#/components/schemas/TakenTime"}}}}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /api/bookings:
+    get:
+      summary: The caller's own bookings
+      security: [{signedIn: []}]
+      responses:
+        "200":
+          description: The caller's bookings, first to last.
+          content: {application/json: {schema: {type: array, items: {$ref: "#/components/schemas/Booking"}}}}
+        "401": {$ref: "#/components/responses/NotSignedIn"}
+    post:
+      summary: Book a room
+      security: [{signedIn: []}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: "#/components/schemas/NewBooking"}}}
+      responses:
+        "201":
+          description: Booked.
+          content: {application/json: {schema: {$ref: "#/components/schemas/Booking"}}}
+        "401": {$ref: "#/components/responses/NotSignedIn"}
+        "409": {$ref: "#/components/responses/AlreadyBooked"}
+        "422": {$ref: "#/components/responses/Incomplete"}
+
+  /api/bookings/{booking_id}:
+    parameters: [{$ref: "#/components/parameters/BookingId"}]
+    get:
+      summary: One booking
+      security: [{signedIn: []}]
+      responses:
+        "200":
+          description: The booking.
+          content: {application/json: {schema: {$ref: "#/components/schemas/Booking"}}}
+        "401": {$ref: "#/components/responses/NotSignedIn"}
+        "403": {$ref: "#/components/responses/NotAllowed"}
+        "404": {$ref: "#/components/responses/NotFound"}
+    patch:
+      summary: Move a booking to another time
+      security: [{signedIn: []}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: "#/components/schemas/NewTime"}}}
+      responses:
+        "200":
+          description: Moved.
+          content: {application/json: {schema: {$ref: "#/components/schemas/Booking"}}}
+        "401": {$ref: "#/components/responses/NotSignedIn"}
+        "403": {$ref: "#/components/responses/NotAllowed"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/AlreadyBooked"}
+        "422": {$ref: "#/components/responses/Incomplete"}
+    delete:
+      summary: Cancel a booking
+      description: The booking stays on record with the status canceled.
+      security: [{signedIn: []}]
+      responses:
+        "200":
+          description: Canceled.
+          content: {application/json: {schema: {$ref: "#/components/schemas/Booking"}}}
+        "401": {$ref: "#/components/responses/NotSignedIn"}
+        "403": {$ref: "#/components/responses/NotAllowed"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /api/staff/bookings:
+    get:
+      summary: Every booking, for library staff
+      security: [{signedIn: []}]
+      responses:
+        "200":
+          description: Every booking, first to last.
+          content: {application/json: {schema: {type: array, items: {$ref: "#/components/schemas/Booking"}}}}
+        "401": {$ref: "#/components/responses/NotSignedIn"}
+        "403": {$ref: "#/components/responses/NotAllowed"}
+
+  /api/staff/rooms:
+    post:
+      summary: Add a room, for library staff
+      security: [{signedIn: []}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: "#/components/schemas/NewRoom"}}}
+      responses:
+        "201":
+          description: The room is added.
+          content: {application/json: {schema: {$ref: "#/components/schemas/Room"}}}
+        "401": {$ref: "#/components/responses/NotSignedIn"}
+        "403": {$ref: "#/components/responses/NotAllowed"}
+        "409": {description: There is already a room with that name.}
+        "422": {$ref: "#/components/responses/Incomplete"}
