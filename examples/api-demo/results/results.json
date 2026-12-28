@@ -1,0 +1,1088 @@
+{
+ "read": {
+  "files": 4,
+  "routes": 11,
+  "spec_operations": 11,
+  "tables": 4,
+  "requirements": 12,
+  "requirements_linked": 12
+ },
+ "steps": [
+  {
+   "name": "Read the source",
+   "status": "done",
+   "detail": "4 files, 11 routes, 11 findings"
+  },
+  {
+   "name": "Propose links",
+   "status": "not run",
+   "detail": "no model is configured; requirements link to code only where they name their route"
+  },
+  {
+   "name": "Find request bodies",
+   "status": "done",
+   "detail": "5 operation(s) take a body, from openapi.yaml"
+  },
+  {
+   "name": "Sign in",
+   "status": "done",
+   "detail": "signed in: user (a token), staff (a token)"
+  },
+  {
+   "name": "Test the findings",
+   "status": "done",
+   "detail": "2 testable: 2 confirmed, 0 cleared, 0 not run"
+  },
+  {
+   "name": "Try the permissions table",
+   "status": "done",
+   "detail": "33 cells: 28 hold, 2 broken, 3 not run"
+  },
+  {
+   "name": "Browse the application",
+   "status": "not run",
+   "detail": "turned off (--no-browser)"
+  },
+  {
+   "name": "Carry out journeys",
+   "status": "not run",
+   "detail": "no journeys file was given"
+  },
+  {
+   "name": "Line existing tests up with requirements",
+   "status": "done",
+   "detail": "0 requirement(s) have no test"
+  },
+  {
+   "name": "Check that each test can fail",
+   "status": "done",
+   "detail": "19 proven able to fail"
+  },
+  {
+   "name": "Compare with the last run",
+   "status": "not run",
+   "detail": "no memory file was given (--memory FILE)"
+  }
+ ],
+ "items": [
+  {
+   "group": "wrong_now",
+   "source": "Source",
+   "title": "The spec says DELETE /api/bookings/{booking_id} needs authentication, but the code shows no check",
+   "detail": "No dependency, decorator or middleware on this route looks like an access check. Confirmed by a request to the running system: DELETE /api/bookings/{booking_id} let a caller through without signing in: 200.",
+   "where": "app.py:227"
+  },
+  {
+   "group": "wrong_now",
+   "source": "Source",
+   "title": "The code uses column `bookings.updated_at`, which the table does not have",
+   "detail": "Reached from PATCH /api/bookings/{booking_id}. The statement will fail when it runs.",
+   "where": "app.py:221"
+  },
+  {
+   "group": "wrong_now",
+   "source": "Source",
+   "title": "POST /api/sign-in: the spec promises `expires_at` in the response, which the backend does not return",
+   "detail": "A client that reads it gets nothing.",
+   "where": "app.py:138"
+  },
+  {
+   "group": "wrong_now",
+   "source": "Source",
+   "title": "REQ-3 says users.email is unique, but the database does not enforce it",
+   "detail": "“A person opens an account (POST /api/accounts), then signs in (POST /api/sign-in), with an email address and a password. The email address o” The column has no UNIQUE constraint, so duplicates will be accepted.",
+   "where": "schema.sql:3"
+  },
+  {
+   "group": "wrong_now",
+   "source": "Source",
+   "title": "REQ-7 limits GET /api/bookings/{booking_id} to the owner, but the code does not check who owns the row",
+   "detail": "“A patron can see only their own bookings (GET /api/bookings, GET /api/bookings/{booking_id}).” `bookings` has an owner column (`user_id`), and nothing this handler runs compares it or filters on it. Confirmed by a request to the running system: GET /api/bookings/{booking_id} gave one user another user's row: 200.",
+   "where": "app.py:170"
+  },
+  {
+   "group": "wrong_now",
+   "source": "Source",
+   "title": "REQ-9 requires sign-in, but DELETE /api/bookings/{booking_id} shows no access check",
+   "detail": "“A patron must be signed in to cancel a booking, and can cancel only their own (DELETE /api/bookings/{booking_id}).” No dependency, decorator or middleware on this route looks like an access check. Confirmed by a request to the running system: DELETE /api/bookings/{booking_id} let a caller through without signing in: 200.",
+   "where": "app.py:227"
+  },
+  {
+   "group": "wrong_now",
+   "source": "Source",
+   "title": "GET /api/bookings/{booking_id} is limited to the owner's rows, but the code does not check who owns the row",
+   "detail": "`bookings` has an owner column (`user_id`), and nothing this handler runs compares it or filters on it. Confirmed by a request to the running system: GET /api/bookings/{booking_id} gave one user another user's row: 200.",
+   "where": "app.py:170"
+  },
+  {
+   "group": "wrong_now",
+   "source": "Source",
+   "title": "DELETE /api/bookings/{booking_id} must refuse a caller who is not signed in, but the code shows no access check",
+   "detail": "Allowed: user, staff. No dependency, decorator or middleware on this route looks like an access check. Confirmed by a request to the running system: DELETE /api/bookings/{booking_id} let a caller through without signing in: 200.",
+   "where": "app.py:227"
+  },
+  {
+   "group": "wrong_now",
+   "source": "Tests",
+   "title": "The test examples/api-demo/tests/test_rules.py::test_the_calendar_never_shows_who_booked_or_what_for fails",
+   "detail": "It failed in a normal run, before any response was changed.",
+   "where": "examples/api-demo/tests/test_rules.py::test_the_calendar_never_shows_who_booked_or_what_for"
+  },
+  {
+   "group": "wrong_now",
+   "source": "Tests",
+   "title": "The test examples/api-demo/tests/test_rules.py::test_a_second_account_with_the_same_email_is_turned_down fails",
+   "detail": "It failed in a normal run, before any response was changed.",
+   "where": "examples/api-demo/tests/test_rules.py::test_a_second_account_with_the_same_email_is_turned_down"
+  },
+  {
+   "group": "wrong_now",
+   "source": "Tests",
+   "title": "The test examples/api-demo/tests/test_rules.py::test_a_booking_that_overlaps_the_end_of_another_is_turned_down fails",
+   "detail": "It failed in a normal run, before any response was changed.",
+   "where": "examples/api-demo/tests/test_rules.py::test_a_booking_that_overlaps_the_end_of_another_is_turned_down"
+  },
+  {
+   "group": "wrong_now",
+   "source": "Tests",
+   "title": "The test examples/api-demo/tests/test_rules.py::test_a_booking_that_overlaps_the_start_of_another_is_turned_down fails",
+   "detail": "It failed in a normal run, before any response was changed.",
+   "where": "examples/api-demo/tests/test_rules.py::test_a_booking_that_overlaps_the_start_of_another_is_turned_down"
+  },
+  {
+   "group": "wrong_now",
+   "source": "Tests",
+   "title": "The test examples/api-demo/tests/test_rules.py::test_a_booking_that_surrounds_another_is_turned_down fails",
+   "detail": "It failed in a normal run, before any response was changed.",
+   "where": "examples/api-demo/tests/test_rules.py::test_a_booking_that_surrounds_another_is_turned_down"
+  },
+  {
+   "group": "wrong_now",
+   "source": "Tests",
+   "title": "The test examples/api-demo/tests/test_rules.py::test_a_patron_cannot_open_someone_elses_booking fails",
+   "detail": "It failed in a normal run, before any response was changed.",
+   "where": "examples/api-demo/tests/test_rules.py::test_a_patron_cannot_open_someone_elses_booking"
+  },
+  {
+   "group": "wrong_now",
+   "source": "Tests",
+   "title": "The test examples/api-demo/tests/test_rules.py::test_a_patron_can_move_their_own_booking_to_a_free_time fails",
+   "detail": "It failed in a normal run, before any response was changed.",
+   "where": "examples/api-demo/tests/test_rules.py::test_a_patron_can_move_their_own_booking_to_a_free_time"
+  },
+  {
+   "group": "wrong_now",
+   "source": "Tests",
+   "title": "The test examples/api-demo/tests/test_rules.py::test_moving_a_booking_onto_a_taken_time_is_turned_down fails",
+   "detail": "It failed in a normal run, before any response was changed.",
+   "where": "examples/api-demo/tests/test_rules.py::test_moving_a_booking_onto_a_taken_time_is_turned_down"
+  },
+  {
+   "group": "wrong_now",
+   "source": "Tests",
+   "title": "The test examples/api-demo/tests/test_rules.py::test_canceling_without_signing_in_is_turned_down fails",
+   "detail": "It failed in a normal run, before any response was changed.",
+   "where": "examples/api-demo/tests/test_rules.py::test_canceling_without_signing_in_is_turned_down"
+  },
+  {
+   "group": "wrong_now",
+   "source": "Tests",
+   "title": "The test examples/api-demo/tests/test_rules.py::test_a_patron_cannot_cancel_someone_elses_booking fails",
+   "detail": "It failed in a normal run, before any response was changed.",
+   "where": "examples/api-demo/tests/test_rules.py::test_a_patron_cannot_cancel_someone_elses_booking"
+  },
+  {
+   "group": "wrong_now",
+   "source": "Tests",
+   "title": "The test examples/api-demo/tests/test_rules.py::test_a_patron_cannot_list_every_booking fails",
+   "detail": "It failed in a normal run, before any response was changed.",
+   "where": "examples/api-demo/tests/test_rules.py::test_a_patron_cannot_list_every_booking"
+  },
+  {
+   "group": "wrong_now",
+   "source": "Permissions test",
+   "title": "user can call GET /api/staff/bookings, which the permissions table refuses them",
+   "detail": "Seen on the running system: user should be refused, got 200.",
+   "where": "permissions table"
+  },
+  {
+   "group": "likely",
+   "source": "Source",
+   "title": "GET /api/rooms/{room_id}/calendar: the backend returns `booked_by`, which the spec does not mention",
+   "detail": "Check that nothing private is returned by accident.",
+   "where": "app.py:157"
+  },
+  {
+   "group": "likely",
+   "source": "Source",
+   "title": "REQ-11 limits GET /api/staff/bookings to administrators, but no role check is visible",
+   "detail": "“The list of every booking is for staff only (GET /api/staff/bookings).” Nothing on the route or in its handler mentions an admin, role or permission. Any signed-in user may be able to call it.",
+   "where": "app.py:237"
+  }
+ ],
+ "settled_by_a_request": [
+  {
+   "title": "The spec says DELETE /api/bookings/{booking_id} needs authentication, but the code shows no check",
+   "verdict": "confirmed",
+   "evidence": "DELETE /api/bookings/{booking_id} let a caller through without signing in: 200"
+  },
+  {
+   "title": "REQ-7 limits GET /api/bookings/{booking_id} to the owner, but the code does not check who owns the row",
+   "verdict": "confirmed",
+   "evidence": "GET /api/bookings/{booking_id} gave one user another user's row: 200"
+  }
+ ],
+ "permission_cells": [
+  {
+   "role": "anonymous",
+   "route": "POST /api/accounts",
+   "table": "allow",
+   "result": "holds",
+   "evidence": "let through"
+  },
+  {
+   "role": "user",
+   "route": "POST /api/accounts",
+   "table": "allow",
+   "result": "holds",
+   "evidence": "let through"
+  },
+  {
+   "role": "staff",
+   "route": "POST /api/accounts",
+   "table": "allow",
+   "result": "holds",
+   "evidence": "let through"
+  },
+  {
+   "role": "anonymous",
+   "route": "POST /api/sign-in",
+   "table": "allow",
+   "result": "holds",
+   "evidence": "let through"
+  },
+  {
+   "role": "user",
+   "route": "POST /api/sign-in",
+   "table": "allow",
+   "result": "holds",
+   "evidence": "let through"
+  },
+  {
+   "role": "staff",
+   "route": "POST /api/sign-in",
+   "table": "allow",
+   "result": "holds",
+   "evidence": "let through"
+  },
+  {
+   "role": "anonymous",
+   "route": "GET /api/rooms",
+   "table": "allow",
+   "result": "holds",
+   "evidence": "let through"
+  },
+  {
+   "role": "user",
+   "route": "GET /api/rooms",
+   "table": "allow",
+   "result": "holds",
+   "evidence": "let through"
+  },
+  {
+   "role": "staff",
+   "route": "GET /api/rooms",
+   "table": "allow",
+   "result": "holds",
+   "evidence": "let through"
+  },
+  {
+   "role": "anonymous",
+   "route": "GET /api/rooms/{room_id}/calendar",
+   "table": "allow",
+   "result": "holds",
+   "evidence": "let through"
+  },
+  {
+   "role": "user",
+   "route": "GET /api/rooms/{room_id}/calendar",
+   "table": "allow",
+   "result": "holds",
+   "evidence": "let through"
+  },
+  {
+   "role": "staff",
+   "route": "GET /api/rooms/{room_id}/calendar",
+   "table": "allow",
+   "result": "holds",
+   "evidence": "let through"
+  },
+  {
+   "role": "anonymous",
+   "route": "GET /api/bookings",
+   "table": "refuse",
+   "result": "holds",
+   "evidence": "refused"
+  },
+  {
+   "role": "user",
+   "route": "GET /api/bookings",
+   "table": "allow",
+   "result": "holds",
+   "evidence": "let through"
+  },
+  {
+   "role": "staff",
+   "route": "GET /api/bookings",
+   "table": "allow",
+   "result": "holds",
+   "evidence": "let through"
+  },
+  {
+   "role": "anonymous",
+   "route": "POST /api/bookings",
+   "table": "refuse",
+   "result": "holds",
+   "evidence": "refused"
+  },
+  {
+   "role": "user",
+   "route": "POST /api/bookings",
+   "table": "allow",
+   "result": "holds",
+   "evidence": "let through"
+  },
+  {
+   "role": "staff",
+   "route": "POST /api/bookings",
+   "table": "allow",
+   "result": "not run",
+   "evidence": "the server turned the request down as incomplete or invalid (409), so it may never have reached the access check: this shows nothing. A body is sent only when the API spec describes one"
+  },
+  {
+   "role": "anonymous",
+   "route": "GET /api/bookings/{booking_id}",
+   "table": "refuse",
+   "result": "holds",
+   "evidence": "refused"
+  },
+  {
+   "role": "user",
+   "route": "GET /api/bookings/{booking_id}",
+   "table": "allow",
+   "result": "holds",
+   "evidence": "let through"
+  },
+  {
+   "role": "staff",
+   "route": "GET /api/bookings/{booking_id}",
+   "table": "allow",
+   "result": "holds",
+   "evidence": "let through"
+  },
+  {
+   "role": "anonymous",
+   "route": "PATCH /api/bookings/{booking_id}",
+   "table": "refuse",
+   "result": "holds",
+   "evidence": "refused"
+  },
+  {
+   "role": "user",
+   "route": "PATCH /api/bookings/{booking_id}",
+   "table": "allow",
+   "result": "not run",
+   "evidence": "the server failed with 500, which shows nothing about access"
+  },
+  {
+   "role": "staff",
+   "route": "PATCH /api/bookings/{booking_id}",
+   "table": "allow",
+   "result": "not run",
+   "evidence": "the server failed with 500, which shows nothing about access"
+  },
+  {
+   "role": "anonymous",
+   "route": "DELETE /api/bookings/{booking_id}",
+   "table": "refuse",
+   "result": "broken",
+   "evidence": "anonymous should be refused, got 200"
+  },
+  {
+   "role": "user",
+   "route": "DELETE /api/bookings/{booking_id}",
+   "table": "allow",
+   "result": "holds",
+   "evidence": "let through"
+  },
+  {
+   "role": "staff",
+   "route": "DELETE /api/bookings/{booking_id}",
+   "table": "allow",
+   "result": "holds",
+   "evidence": "let through"
+  },
+  {
+   "role": "anonymous",
+   "route": "GET /api/staff/bookings",
+   "table": "refuse",
+   "result": "holds",
+   "evidence": "refused"
+  },
+  {
+   "role": "user",
+   "route": "GET /api/staff/bookings",
+   "table": "refuse",
+   "result": "broken",
+   "evidence": "user should be refused, got 200"
+  },
+  {
+   "role": "staff",
+   "route": "GET /api/staff/bookings",
+   "table": "allow",
+   "result": "holds",
+   "evidence": "let through"
+  },
+  {
+   "role": "anonymous",
+   "route": "POST /api/staff/rooms",
+   "table": "refuse",
+   "result": "holds",
+   "evidence": "refused"
+  },
+  {
+   "role": "user",
+   "route": "POST /api/staff/rooms",
+   "table": "refuse",
+   "result": "holds",
+   "evidence": "refused"
+  },
+  {
+   "role": "staff",
+   "route": "POST /api/staff/rooms",
+   "table": "allow",
+   "result": "holds",
+   "evidence": "let through"
+  }
+ ],
+ "not_examined": [
+  "Source: No frontend API calls were found, so checks that need them were skipped.",
+  "Source: Handler logic beyond data access: for Python handlers this audit follows the code to the SQL and ORM calls it makes; it does not check conditions, validation or what is returned.",
+  "Source: Queries assembled across several variables or by a query builder. JavaScript and TypeScript backends are read as text: Prisma calls and SQL strings are found, column names are not checked.",
+  "Source: Request and response shapes that the source does not state: bodies passed as a variable, handlers other than FastAPI with Pydantic models, field types, and what the frontend reads from a response.",
+  "Source: The running application was asked about the findings it could settle, and nothing else.",
+  "Source: Access checks applied globally (middleware, gateways) or in languages other than Python and JavaScript/TypeScript.",
+  "Source: Frontend requests made through wrappers other than fetch and axios.",
+  "Source: Sign-in, sign-up and password-reset routes were taken to be open by design and not reported for having no access check: POST /api/sign-in. Check they limit repeated attempts.",
+  "Source: Requirements are matched by wording, for four things only: sign-in, ownership, admin-only and uniqueness. The rest of each requirement was not checked; see the Requirements table.",
+  "Source: Permissions are judged from names on the route and in its handler. Run the generated permission tests against a test environment for proof."
+ ],
+ "contract_tests": [
+  {
+   "test": "test_answers_as_the_spec_documents[POST /api/accounts]",
+   "outcome": "passed",
+   "said": ""
+  },
+  {
+   "test": "test_answers_as_the_spec_documents[GET /api/bookings]",
+   "outcome": "passed",
+   "said": ""
+  },
+  {
+   "test": "test_answers_as_the_spec_documents[POST /api/bookings]",
+   "outcome": "passed",
+   "said": ""
+  },
+  {
+   "test": "test_answers_as_the_spec_documents[DELETE /api/bookings/{booking_id}]",
+   "outcome": "passed",
+   "said": ""
+  },
+  {
+   "test": "test_answers_as_the_spec_documents[GET /api/bookings/{booking_id}]",
+   "outcome": "passed",
+   "said": ""
+  },
+  {
+   "test": "test_answers_as_the_spec_documents[PATCH /api/bookings/{booking_id}]",
+   "outcome": "failed",
+   "said": "PATCH /api/bookings/{booking_id} answered 500. The spec documents: 200, 401, 403, 404, 409, 422"
+  },
+  {
+   "test": "test_answers_as_the_spec_documents[GET /api/rooms]",
+   "outcome": "passed",
+   "said": ""
+  },
+  {
+   "test": "test_answers_as_the_spec_documents[GET /api/rooms/{room_id}/calendar]",
+   "outcome": "passed",
+   "said": ""
+  },
+  {
+   "test": "test_answers_as_the_spec_documents[POST /api/sign-in]",
+   "outcome": "failed",
+   "said": "POST /api/sign-in answered 200 without the field(s) the spec requires: expires_at"
+  },
+  {
+   "test": "test_answers_as_the_spec_documents[GET /api/staff/bookings]",
+   "outcome": "passed",
+   "said": ""
+  },
+  {
+   "test": "test_answers_as_the_spec_documents[POST /api/staff/rooms]",
+   "outcome": "skipped",
+   "said": "answered 403, which the spec documents, but it is not a success: the request built from the spec was not accepted, so the success was not checked"
+  },
+  {
+   "test": "test_refuses_a_caller_who_is_not_signed_in[GET /api/bookings]",
+   "outcome": "passed",
+   "said": ""
+  },
+  {
+   "test": "test_refuses_a_caller_who_is_not_signed_in[POST /api/bookings]",
+   "outcome": "passed",
+   "said": ""
+  },
+  {
+   "test": "test_refuses_a_caller_who_is_not_signed_in[DELETE /api/bookings/{booking_id}]",
+   "outcome": "failed",
+   "said": "DELETE /api/bookings/{booking_id} let a caller through without signing in: 200"
+  },
+  {
+   "test": "test_refuses_a_caller_who_is_not_signed_in[GET /api/bookings/{booking_id}]",
+   "outcome": "passed",
+   "said": ""
+  },
+  {
+   "test": "test_refuses_a_caller_who_is_not_signed_in[PATCH /api/bookings/{booking_id}]",
+   "outcome": "passed",
+   "said": ""
+  },
+  {
+   "test": "test_refuses_a_caller_who_is_not_signed_in[GET /api/staff/bookings]",
+   "outcome": "passed",
+   "said": ""
+  },
+  {
+   "test": "test_refuses_a_caller_who_is_not_signed_in[POST /api/staff/rooms]",
+   "outcome": "passed",
+   "said": ""
+  },
+  {
+   "test": "test_turns_down_a_body_with_no_required_field[POST /api/accounts]",
+   "outcome": "passed",
+   "said": ""
+  },
+  {
+   "test": "test_turns_down_a_body_with_no_required_field[POST /api/bookings]",
+   "outcome": "passed",
+   "said": ""
+  },
+  {
+   "test": "test_turns_down_a_body_with_no_required_field[PATCH /api/bookings/{booking_id}]",
+   "outcome": "passed",
+   "said": ""
+  },
+  {
+   "test": "test_turns_down_a_body_with_no_required_field[POST /api/sign-in]",
+   "outcome": "passed",
+   "said": ""
+  },
+  {
+   "test": "test_turns_down_a_body_with_no_required_field[POST /api/staff/rooms]",
+   "outcome": "skipped",
+   "said": "refused before the body was looked at (403)"
+  }
+ ],
+ "rule_tests": [
+  {
+   "test": "test_anyone_can_see_the_rooms_without_signing_in",
+   "outcome": "passed",
+   "said": "",
+   "requirements": [
+    "REQ-1"
+   ]
+  },
+  {
+   "test": "test_anyone_can_see_when_a_room_is_taken_without_signing_in",
+   "outcome": "passed",
+   "said": "",
+   "requirements": [
+    "REQ-1"
+   ]
+  },
+  {
+   "test": "test_the_calendar_never_shows_who_booked_or_what_for",
+   "outcome": "failed",
+   "said": "read the calendar signed in as nobody, and it showed who booked or what for",
+   "requirements": [
+    "REQ-2"
+   ]
+  },
+  {
+   "test": "test_a_new_person_can_open_an_account_and_sign_in",
+   "outcome": "passed",
+   "said": "",
+   "requirements": [
+    "REQ-3"
+   ]
+  },
+  {
+   "test": "test_a_second_account_with_the_same_email_is_turned_down",
+   "outcome": "failed",
+   "said": "opened a second account with the same email, and the API answered 201",
+   "requirements": [
+    "REQ-3"
+   ]
+  },
+  {
+   "test": "test_a_signed_in_user_can_book_a_room_and_it_is_stored",
+   "outcome": "passed",
+   "said": "",
+   "requirements": [
+    "REQ-4"
+   ]
+  },
+  {
+   "test": "test_booking_without_signing_in_is_turned_down",
+   "outcome": "passed",
+   "said": "",
+   "requirements": [
+    "REQ-4"
+   ]
+  },
+  {
+   "test": "test_a_booking_that_overlaps_the_end_of_another_is_turned_down",
+   "outcome": "failed",
+   "said": "booked room 8 from 11:00 to 13:00 while it was taken from 10:00 to 12:00, and the API answered 201",
+   "requirements": [
+    "REQ-5"
+   ]
+  },
+  {
+   "test": "test_a_booking_that_overlaps_the_start_of_another_is_turned_down",
+   "outcome": "failed",
+   "said": "booked room 9 from 09:00 to 11:00 while it was taken from 10:00 to 12:00, and the API answered 201",
+   "requirements": [
+    "REQ-5"
+   ]
+  },
+  {
+   "test": "test_a_booking_that_surrounds_another_is_turned_down",
+   "outcome": "failed",
+   "said": "booked room 10 from 09:30 to 12:30 while it was taken from 10:00 to 12:00, and the API answered 201",
+   "requirements": [
+    "REQ-5"
+   ]
+  },
+  {
+   "test": "test_a_booking_may_start_the_moment_another_ends",
+   "outcome": "passed",
+   "said": "",
+   "requirements": [
+    "REQ-5"
+   ]
+  },
+  {
+   "test": "test_a_booking_that_ends_the_moment_it_starts_is_turned_down",
+   "outcome": "passed",
+   "said": "",
+   "requirements": [
+    "REQ-6"
+   ]
+  },
+  {
+   "test": "test_a_booking_of_exactly_four_hours_is_accepted",
+   "outcome": "passed",
+   "said": "",
+   "requirements": [
+    "REQ-6"
+   ]
+  },
+  {
+   "test": "test_a_booking_one_minute_over_four_hours_is_turned_down",
+   "outcome": "passed",
+   "said": "",
+   "requirements": [
+    "REQ-6"
+   ]
+  },
+  {
+   "test": "test_a_patron_listing_bookings_sees_only_their_own",
+   "outcome": "passed",
+   "said": "",
+   "requirements": [
+    "REQ-7"
+   ]
+  },
+  {
+   "test": "test_a_patron_cannot_open_someone_elses_booking",
+   "outcome": "failed",
+   "said": "a patron asked for another patron's booking 17, and the API answered 200",
+   "requirements": [
+    "REQ-7"
+   ]
+  },
+  {
+   "test": "test_a_patron_can_move_their_own_booking_to_a_free_time",
+   "outcome": "failed",
+   "said": "moved own booking to a free time, and the API answered 500",
+   "requirements": [
+    "REQ-8"
+   ]
+  },
+  {
+   "test": "test_moving_a_booking_onto_a_taken_time_is_turned_down",
+   "outcome": "failed",
+   "said": "moved a booking to 11:00 to 13:00 while the room was taken from 10:00 to 12:00, and the API answered 500",
+   "requirements": [
+    "REQ-8",
+    "REQ-5"
+   ]
+  },
+  {
+   "test": "test_moving_a_booking_cannot_make_it_longer_than_four_hours",
+   "outcome": "passed",
+   "said": "",
+   "requirements": [
+    "REQ-8",
+    "REQ-6"
+   ]
+  },
+  {
+   "test": "test_a_patron_cannot_move_someone_elses_booking",
+   "outcome": "passed",
+   "said": "",
+   "requirements": [
+    "REQ-8"
+   ]
+  },
+  {
+   "test": "test_canceling_without_signing_in_is_turned_down",
+   "outcome": "failed",
+   "said": "canceled booking 23 without signing in, and the API answered 200",
+   "requirements": [
+    "REQ-9"
+   ]
+  },
+  {
+   "test": "test_a_patron_cannot_cancel_someone_elses_booking",
+   "outcome": "failed",
+   "said": "a patron canceled another patron's booking 24, and the API answered 200",
+   "requirements": [
+    "REQ-9"
+   ]
+  },
+  {
+   "test": "test_a_patron_can_cancel_their_own_booking_and_it_stays_on_record",
+   "outcome": "passed",
+   "said": "",
+   "requirements": [
+    "REQ-9"
+   ]
+  },
+  {
+   "test": "test_a_canceled_booking_frees_the_room_for_that_time",
+   "outcome": "passed",
+   "said": "",
+   "requirements": [
+    "REQ-10"
+   ]
+  },
+  {
+   "test": "test_a_patron_cannot_list_every_booking",
+   "outcome": "failed",
+   "said": "a patron asked for every booking, and the API answered 200",
+   "requirements": [
+    "REQ-11"
+   ]
+  },
+  {
+   "test": "test_the_list_of_every_booking_needs_signing_in",
+   "outcome": "passed",
+   "said": "",
+   "requirements": [
+    "REQ-11"
+   ]
+  },
+  {
+   "test": "test_staff_can_list_every_patrons_bookings",
+   "outcome": "passed",
+   "said": "",
+   "requirements": [
+    "REQ-11"
+   ]
+  },
+  {
+   "test": "test_staff_can_add_a_room_and_it_is_stored",
+   "outcome": "passed",
+   "said": "",
+   "requirements": [
+    "REQ-12"
+   ]
+  },
+  {
+   "test": "test_a_patron_cannot_add_a_room",
+   "outcome": "passed",
+   "said": "",
+   "requirements": [
+    "REQ-12"
+   ]
+  },
+  {
+   "test": "test_a_second_room_with_the_same_name_is_turned_down",
+   "outcome": "passed",
+   "said": "",
+   "requirements": [
+    "REQ-12"
+   ]
+  }
+ ],
+ "replays": {
+  "cancel-without-sign-in": [
+   {
+    "as": "nobody",
+    "request": "DELETE /api/bookings/2",
+    "json": null,
+    "status": 200,
+    "reply": {
+     "id": 2,
+     "room_id": 1,
+     "starts_at": "2027-03-01T14:00:00",
+     "ends_at": "2027-03-01T15:00:00",
+     "purpose": "Job interview",
+     "status": "canceled",
+     "booked_by": "lee@example.com"
+    }
+   }
+  ],
+  "read-another-booking": [
+   {
+    "as": "Pat, a patron",
+    "request": "GET /api/bookings/2",
+    "json": null,
+    "status": 200,
+    "reply": {
+     "id": 2,
+     "room_id": 1,
+     "starts_at": "2027-03-01T14:00:00",
+     "ends_at": "2027-03-01T15:00:00",
+     "purpose": "Job interview",
+     "status": "booked",
+     "booked_by": "lee@example.com"
+    }
+   }
+  ],
+  "staff-list-open": [
+   {
+    "as": "Pat, a patron",
+    "request": "GET /api/staff/bookings",
+    "json": null,
+    "status": 200,
+    "reply": [
+     {
+      "id": 1,
+      "room_id": 1,
+      "starts_at": "2027-03-01T10:00:00",
+      "ends_at": "2027-03-01T12:00:00",
+      "purpose": "Book club",
+      "status": "booked",
+      "booked_by": "pat@example.com"
+     },
+     {
+      "id": 2,
+      "room_id": 1,
+      "starts_at": "2027-03-01T14:00:00",
+      "ends_at": "2027-03-01T15:00:00",
+      "purpose": "Job interview",
+      "status": "booked",
+      "booked_by": "lee@example.com"
+     }
+    ]
+   }
+  ],
+  "calendar-shows-email": [
+   {
+    "as": "nobody",
+    "request": "GET /api/rooms/1/calendar",
+    "json": null,
+    "status": 200,
+    "reply": [
+     {
+      "starts_at": "2027-03-01T10:00:00",
+      "ends_at": "2027-03-01T12:00:00",
+      "booked_by": "pat@example.com"
+     },
+     {
+      "starts_at": "2027-03-01T14:00:00",
+      "ends_at": "2027-03-01T15:00:00",
+      "booked_by": "lee@example.com"
+     }
+    ]
+   }
+  ],
+  "overlapping-bookings": [
+   {
+    "as": "Lee, another patron",
+    "request": "POST /api/bookings",
+    "json": {
+     "room_id": 1,
+     "starts_at": "2027-03-01T11:00:00",
+     "ends_at": "2027-03-01T13:00:00",
+     "purpose": "Chess club"
+    },
+    "status": 201,
+    "reply": {
+     "id": 3,
+     "room_id": 1,
+     "starts_at": "2027-03-01T11:00:00",
+     "ends_at": "2027-03-01T13:00:00",
+     "purpose": "Chess club",
+     "status": "booked",
+     "booked_by": "lee@example.com"
+    }
+   },
+   {
+    "sql": "SELECT id, starts_at, ends_at, status FROM bookings WHERE room_id = 1 AND starts_at < '2027-03-01T13:00:00' ORDER BY starts_at",
+    "columns": [
+     "id",
+     "starts_at",
+     "ends_at",
+     "status"
+    ],
+    "rows": [
+     [
+      1,
+      "2027-03-01T10:00:00",
+      "2027-03-01T12:00:00",
+      "booked"
+     ],
+     [
+      3,
+      "2027-03-01T11:00:00",
+      "2027-03-01T13:00:00",
+      "booked"
+     ]
+    ]
+   }
+  ],
+  "moving-always-fails": [
+   {
+    "as": "Pat, a patron",
+    "request": "PATCH /api/bookings/1",
+    "json": {
+     "starts_at": "2027-03-07T10:00:00",
+     "ends_at": "2027-03-07T11:00:00"
+    },
+    "status": 500,
+    "reply": "Internal Server Error"
+   },
+   {
+    "sql": "SELECT id, starts_at, ends_at, status FROM bookings WHERE id = 1",
+    "columns": [
+     "id",
+     "starts_at",
+     "ends_at",
+     "status"
+    ],
+    "rows": [
+     [
+      1,
+      "2027-03-01T10:00:00",
+      "2027-03-01T12:00:00",
+      "booked"
+     ]
+    ]
+   },
+   {
+    "log": [
+     "sqlite3.OperationalError: no such column: updated_at"
+    ]
+   }
+  ],
+  "duplicate-accounts": [
+   {
+    "as": "nobody",
+    "request": "POST /api/accounts",
+    "json": {
+     "email": "sam@example.com",
+     "name": "Sam One",
+     "password": "(left out)"
+    },
+    "status": 201,
+    "reply": {
+     "id": 4,
+     "email": "sam@example.com",
+     "name": "Sam One"
+    }
+   },
+   {
+    "as": "nobody",
+    "request": "POST /api/accounts",
+    "json": {
+     "email": "sam@example.com",
+     "name": "Sam Two",
+     "password": "(left out)"
+    },
+    "status": 201,
+    "reply": {
+     "id": 5,
+     "email": "sam@example.com",
+     "name": "Sam Two"
+    }
+   },
+   {
+    "sql": "SELECT id, email, name FROM users WHERE email = 'sam@example.com'",
+    "columns": [
+     "id",
+     "email",
+     "name"
+    ],
+    "rows": [
+     [
+      4,
+      "sam@example.com",
+      "Sam One"
+     ],
+     [
+      5,
+      "sam@example.com",
+      "Sam Two"
+     ]
+    ]
+   },
+   {
+    "as": "nobody",
+    "request": "POST /api/sign-in",
+    "json": {
+     "email": "sam@example.com",
+     "password": "(left out)"
+    },
+    "status": 401,
+    "reply": {
+     "detail": "That email address and password do not match an account"
+    }
+   }
+  ],
+  "sign-in-expiry-missing": [
+   {
+    "as": "nobody",
+    "request": "POST /api/sign-in",
+    "json": {
+     "email": "pat@example.com",
+     "password": "(left out)"
+    },
+    "status": 200,
+    "reply": {
+     "access_token": "(left out)"
+    }
+   }
+  ]
+ },
+ "run": {
+  "date": "2026-12-23",
+  "python": "3.12.7",
+  "fastapi": "0.115.0",
+  "sqlite": "3.45.3"
+ }
+}

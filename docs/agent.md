@@ -199,6 +199,9 @@ source code. `--no-model` turns it off even if one is configured. Confirm the pr
 ## What it has been tried on
 
 - Small applications with planted faults, in this project's tests.
+- `examples/api-demo`, a demonstration API with nine planted faults. The agent raised seven.
+  Tests written from the requirements found one more, and one was missed. We wrote the
+  application and the faults ourselves, so this does not show how many it would find elsewhere.
 - **Four real running applications**: the Flask project's tutorial application (cookie
   sign-in), the FastAPI full-stack template (tokens, an admin role, PostgreSQL), and two of
   our own: Agent Escrow (keys and roles) and Verdict's web interface (no sign-in at all).
