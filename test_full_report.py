@@ -85,6 +85,13 @@ def test_test_results_and_browser_results_are_included_when_given():
                                tests_given=True)
     part = [p for p in broken.parts if p.name == "Whether each test can fail"][0]
     assert not part.ran and "pytest timed out" in part.summary, "a run that did not complete is not a pass"
+    assert not broken.ok and broken.exit_code == 1, "the demo has faults"
+    assert "There may be more: not everything that was asked for was tested." in full_report.render_markdown(broken)
+    broken.items = []
+    assert not broken.ok and broken.exit_code == 3
+    text = full_report.render_markdown(broken)
+    assert "**Not fully tested, so this is not a pass.**" in text and "**Nothing found" not in text
+    assert "- Whether each test can fail: the run did not complete: pytest timed out" in text
 
 
 def test_with_nothing_but_source_the_report_says_what_is_missing(tmp_path):

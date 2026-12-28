@@ -31,10 +31,11 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 import data_access
 import shapes
@@ -117,7 +118,12 @@ class AppModel:
     spec_files: List[str] = field(default_factory=list)
     tables: List[Table] = field(default_factory=list)
     files_read: int = 0
-    files_skipped: List[str] = field(default_factory=list)
+    files_skipped: Dict[str, str] = field(default_factory=dict)  # path → why it could not be read
+
+    def layers(self) -> Dict[str, int]:
+        """How much was found of each layer. Checks that need a layer are skipped when it is empty."""
+        return {"backend routes": len(self.routes), "frontend API calls": len(self.calls),
+                "API spec operations": len(self.spec_operations), "database tables": len(self.tables)}
 
 
 @dataclass
@@ -171,21 +177,42 @@ def normalize_path(path: str) -> str:
     return path.rstrip("/") or "/"
 
 
-def _files(root: Path, suffixes: Sequence[str], model: AppModel) -> List[Path]:
+def _files(root: Path, suffixes: Sequence[str], model: AppModel,
+           wanted: Callable[[Path], bool] = lambda path: True) -> List[Path]:
+    """The files of one kind. One that is wanted and cannot be read is written down in the model."""
     found = []
     for path in sorted(root.rglob("*")):
-        if not path.is_file() or path.suffix.lower() not in suffixes:
-            continue
-        if any(part in SKIP_DIRS for part in path.relative_to(root).parts[:-1]):
+        rel = path.relative_to(root)
+        if any(part in SKIP_DIRS for part in rel.parts[:-1]):
             continue
         try:
-            if path.stat().st_size > MAX_FILE_BYTES:
-                model.files_skipped.append(f"{path.relative_to(root)} (larger than 1 MB)")
+            if path.is_dir():
+                if rel.name not in SKIP_DIRS and not os.access(path, os.R_OK | os.X_OK):
+                    model.files_skipped[str(rel)] = "a folder that could not be opened"
                 continue
+            if path.suffix.lower() not in suffixes or not (path.is_file() or path.is_symlink()):
+                continue
+            with path.open("rb") as f:
+                too_large = os.fstat(f.fileno()).st_size > MAX_FILE_BYTES
         except OSError:
+            if path.suffix.lower() in suffixes:
+                model.files_skipped[str(rel)] = "could not be read"
             continue
-        found.append(path)
+        if not too_large:
+            found.append(path)
+        elif wanted(path):
+            model.files_skipped[str(rel)] = "larger than 1 MB"
     return found
+
+
+def _left_out(rel: Path) -> bool:
+    """Python that is not part of the running application: its tests and its migrations."""
+    return (rel.name.startswith("test_") or rel.name.endswith("_test.py") or rel.name == "conftest.py"
+            or any(part in ("tests", "test", "migrations", "alembic") for part in rel.parts))
+
+
+def _js_test(path: Path) -> bool:
+    return bool(re.search(r"\.(test|spec)\.[jt]sx?$", path.name))
 
 
 def _read(path: Path) -> str:
@@ -502,9 +529,20 @@ def js_calls(source: str, filename: str) -> List[ApiCall]:
 # ── OpenAPI ───────────────────────────────────────────────────────────────────
 
 
-def spec_operations(path: Path, root: Path) -> List[Route]:
+def _is_spec(text: str) -> bool:
+    return bool(re.search(r"^\s*[\"']?(openapi|swagger)[\"']?\s*:", text, re.MULTILINE))
+
+
+def _starts_like_a_spec(path: Path) -> bool:
+    """For a file that is too large to read: most large JSON files are data, not a spec."""
+    with path.open("rb") as f:
+        return _is_spec(f.read(100_000).decode("utf-8", errors="replace"))
+
+
+def spec_operations(path: Path, root: Path) -> Optional[List[Route]]:
+    """The operations in an API spec, [] for a file that is no spec, None for a spec that is broken."""
     text = _read(path)
-    if not re.search(r"^\s*[\"']?(openapi|swagger)[\"']?\s*:", text, re.MULTILINE):
+    if not _is_spec(text):
         return []
     try:
         if path.suffix.lower() == ".json":
@@ -514,7 +552,7 @@ def spec_operations(path: Path, root: Path) -> List[Route]:
 
             spec = yaml.safe_load(text)
     except Exception:  # noqa: BLE001 - an unreadable spec is reported as not examined
-        return []
+        return None
     if not isinstance(spec, dict) or not isinstance(spec.get("paths"), dict):
         return []
     base = ""
@@ -759,18 +797,16 @@ def build_model(root_path: str) -> AppModel:
     model = AppModel(root=str(root))
     trees: List[Tuple[str, ast.AST]] = []
     sources: List[Tuple[str, str]] = []
-    for path in _files(root, (".py",), model):
+    for path in _files(root, (".py",), model, lambda p: not _left_out(p.relative_to(root))):
         source, rel = _read(path), str(path.relative_to(root))
-        if (path.name.startswith("test_") or path.name.endswith("_test.py") or path.name == "conftest.py"
-                or "tests" in path.parts or "test" in path.parts or "migrations" in path.parts
-                or "alembic" in path.parts):
+        if _left_out(path.relative_to(root)):
             continue
-        model.files_read += 1
         try:
             tree = parse_python(source)
-        except SyntaxError:
-            model.files_skipped.append(f"{rel} (could not be parsed as Python)")
+        except (SyntaxError, ValueError):       # ValueError: a null byte, before Python 3.12
+            model.files_skipped[rel] = "could not be parsed as Python"
             continue
+        model.files_read += 1
         trees.append((rel, tree))
         sources.append((rel, source))
     aliases = annotated_aliases(trees)
@@ -788,13 +824,14 @@ def build_model(root_path: str) -> AppModel:
     _attach_handler_data(model, trees)
     types: Dict[str, Tuple[Dict[str, bool], bool]] = {}
     js_sources: List[Tuple[str, str]] = []
-    for path in _files(root, (".js", ".jsx", ".ts", ".tsx", ".mjs", ".vue", ".svelte"), model):
+    for path in _files(root, (".js", ".jsx", ".ts", ".tsx", ".mjs", ".vue", ".svelte"), model,
+                       lambda p: not _js_test(p)):
         source, rel = _read(path), str(path.relative_to(root))
         if path.suffix.lower() in (".ts", ".tsx", ".vue", ".svelte"):
             for name, value in shapes.ts_types(source).items():
                 # Two different types of one name: the body cannot be told, so neither is used.
                 types[name] = value if name not in types or types[name] == value else ({}, True)
-        if re.search(r"\.(test|spec)\.[jt]sx?$", path.name):
+        if _js_test(path):
             continue
         model.files_read += 1
         model.routes += js_routes(source, rel)
@@ -823,8 +860,10 @@ def build_model(root_path: str) -> AppModel:
         model.tables += created_here
     for source in sql_sources:      # a later migration may add a key to a table from an earlier one
         apply_sql_alterations(model.tables, source)
-    for path in _files(root, (".yaml", ".yml", ".json"), model):
+    for path in _files(root, (".yaml", ".yml", ".json"), model, _starts_like_a_spec):
         operations = spec_operations(path, root)
+        if operations is None:
+            model.files_skipped[str(path.relative_to(root))] = "an API spec that could not be parsed"
         if operations:
             model.files_read += 1
             model.spec_files.append(str(path.relative_to(root)))
@@ -1139,9 +1178,7 @@ def audit(model: AppModel, requirements: Optional[list] = None, links: Optional[
                 add("likely", f"{table.name}.{column.name} looks like a reference but has no foreign key",
                     "The database will accept a value that points at nothing.", _where(table))
 
-    layers = [("backend routes", model.routes), ("frontend API calls", model.calls),
-              ("API spec operations", model.spec_operations), ("database tables", model.tables)]
-    for label, found in layers:
+    for label, found in model.layers().items():
         if not found:
             report.not_examined.append(f"No {label} were found, so checks that need them were skipped.")
     report.not_examined += [
@@ -1161,7 +1198,7 @@ def audit(model: AppModel, requirements: Optional[list] = None, links: Optional[
         report.not_examined.append(
             "Sign-in, sign-up and password-reset routes were taken to be open by design and not reported "
             "for having no access check: " + ", ".join(public) + ". Check they limit repeated attempts.")
-    report.not_examined += [f"Skipped: {item}" for item in model.files_skipped]
+    report.not_examined += [f"Skipped: {path} ({why})" for path, why in model.files_skipped.items()]
     if requirements is not None:
         import requirements_audit
 

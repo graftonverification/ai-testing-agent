@@ -101,6 +101,84 @@ def test_a_check_that_stops_running_is_reported_not_passed(app, monkeypatch):
     assert any("did not run this time" in line for line in second.needs_person)
 
 
+@pytest.mark.parametrize("change_it", [
+    lambda cfg: setattr(cfg, "url", "http://127.0.0.1:9"),       # nothing answers
+    lambda cfg: setattr(cfg, "url", ""),                         # no address
+    lambda cfg: setattr(cfg, "policy", None),                    # no permissions table
+])
+def test_a_fault_that_was_not_tested_is_not_fixed_and_the_run_is_not_a_pass(app, change_it):
+    agent.run(app, today=_day(1))                                # the hole is there
+    change_it(app)
+    run = agent.run(app, today=_day(2))
+    assert run.changes.fixed == [] and f"{HOLE} (was wrong, not tested this time)" in run.changes.stopped_running
+    assert HOLE in run.changes.not_retested and not run.ok and run.report.exit_code == 3
+    assert any("from an earlier run were not tested again" in line for line in run.report.not_done)
+
+
+def test_a_fault_stays_on_the_list_until_someone_has_looked_again(app):
+    def run(day, look=True, fixed=False):
+        _App.fixed = fixed
+        app.url = url if look else ""
+        return agent.run(app, today=_day(day)).changes
+
+    url = app.url
+    run(1)
+    run(2, look=False)
+    third = run(3, look=False)
+    assert third.fixed == [] and f"{HOLE} (was wrong on 2026-11-01, not tested since)" in third.stopped_running
+    fourth = run(4)                                              # it was there all the time: no fix came undone
+    assert fourth.still_wrong == [(HOLE, "2026-11-01")] and not fourth.back_again and not fourth.new
+    run(5, look=False, fixed=True)
+    assert run(6, fixed=True).fixed == [HOLE], "fixed while nobody looked, and seen now"
+    assert HOLE not in " ".join(run(7, look=False).not_retested), "a fault that was seen fixed is settled"
+
+
+SCHEMA = "CREATE TABLE notes (id INTEGER PRIMARY KEY);\n"
+BAD_SQL = ("@app.post('/notes')\ndef add(db=Depends(get_db), user=Depends(current_user)):\n"
+           "    db.execute('INSERT INTO notes (title) VALUES (1)')\n    return {}\n")
+GOOD_SQL = BAD_SQL.replace("(title)", "(id)")
+
+
+def test_a_fault_in_the_source_is_fixed_only_if_the_source_was_read(tmp_path):
+    source = tmp_path / "src"
+    source.mkdir()
+    (source / "schema.sql").write_text(SCHEMA)
+    (source / "other.py").write_text("@app.get('/about')\ndef about():\n    return {}\n")
+    cfg = agent.Config(path=str(source), memory=str(tmp_path / "memory.json"))
+
+    def run(day, text):
+        (source / "app.py").write_text(text)
+        return agent.run(cfg, today=_day(day)).changes
+
+    run(1, BAD_SQL)
+    fault = "The code uses column `notes.title`, which the table does not have [app.py]"
+    unread = run(2, BAD_SQL + "def broken(:\n")
+    assert unread.fixed == [] and unread.stopped_running == [f"{fault} (was wrong, not tested this time)"]
+    (source / "other.py").unlink()
+    empty = run(3, "")                                            # a whole layer is gone
+    assert empty.fixed == [] and empty.stopped_running == [f"{fault} (was wrong on 2026-11-01, not tested since)"]
+    fixed = run(4, GOOD_SQL)
+    assert fixed.fixed == [fault] and fixed.stopped_running == []
+    assert run(5, GOOD_SQL).fixed == []
+    assert run(6, BAD_SQL).back_again == [fault]
+
+
+def test_what_each_kind_of_finding_needs_before_it_counts_as_fixed():
+    def record(states, found_by=None, checks=("Source audit", "Browser check", "Journeys")):
+        return {"date": "2026-11-01", "commit": "", "ok": True, "states": states, "found_by": found_by or {},
+                "checks_run": list(checks), "skipped": [], "layers": {}}
+
+    page, journey = "finding: The page / did not load [/]", "journey: Sign up"
+    then = record({page: "wrong", journey: "wrong"}, {page: "Browser"})
+    seen = agent_memory.compare(record({journey: "fine"}), [then])
+    assert seen.fixed == ["The page / did not load [/]", "Sign up"]
+    blind = agent_memory.compare(record({}, checks=("Source audit",)), [then])
+    assert blind.fixed == [] and len(blind.stopped_running) == 2
+    dropped = agent_memory.compare(record({}), [then])
+    assert dropped.fixed == ["The page / did not load [/]"], "a journey that was taken out of the file was not fixed"
+    assert dropped.stopped_running == ["Sign up (was wrong, not tested this time)"]
+
+
 def test_a_new_fault_is_new(app):
     _App.fixed = True
     first = agent.run(app, today=_day(1))
@@ -117,8 +195,9 @@ def test_the_memory_holds_names_and_states_only(app, monkeypatch):
     for secret in ("u-token", "a-token", "Depends(", "def purge"):
         assert secret not in text
     record = json.loads(text)["runs"][0]
-    assert set(record) == {"date", "commit", "ok", "states"}
+    assert set(record) == {"date", "commit", "ok", "states", "found_by", "checks_run", "skipped", "layers"}
     assert set(record["states"].values()) <= {"wrong", "fine", "not run", "likely", "unclear"}
+    assert set(record["layers"].values()) <= set(range(20)) and record["skipped"] == []
 
 
 def test_a_file_that_is_not_a_memory_is_refused_and_left_alone(app, tmp_path):
@@ -129,6 +208,12 @@ def test_a_file_that_is_not_a_memory_is_refused_and_left_alone(app, tmp_path):
     step = next(s for s in run.steps if s.name == "Compare with the last run")
     assert step.status == "failed" and "is not an agent memory file" in step.detail
     assert other.read_text() == '{"mine": true}', "someone else's file is never written over"
+    earlier = '{"format": "ata-agent-memory/1", "runs": []}'
+    other.write_text(earlier)
+    step = next(s for s in agent.run(app, today=_day(1)).steps if s.name == "Compare with the last run")
+    assert step.status == "failed" and "did not write down what each run looked at" in step.detail
+    assert other.read_text() == earlier
+    other.write_text('{"mine": true}')
     assert not run.remembered and "Since the last run" not in agent.render_markdown(run)
 
     app.memory = ""

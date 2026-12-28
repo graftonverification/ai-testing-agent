@@ -315,7 +315,10 @@ python cli.py audit path/to/app --baseline baseline.json    # on the pull reques
 With `--baseline` the report shows only what the change did: new findings, fixed findings,
 and a count of what was already there. It exits 1 only when the change adds something that
 is wrong now, so known problems do not block every pull request. A finding that only moved
-to another line is not new. `docs/audit-on-pull-requests.md` has a GitHub Actions example.
+to another line is not new. A finding that is gone counts as fixed only if this audit read
+everything the earlier one read. If a file could not be read, or a whole layer was not found,
+the report says so and it exits 3: that is not a pass. `docs/audit-on-pull-requests.md` has a
+GitHub Actions example.
 
 ### In a real browser
 

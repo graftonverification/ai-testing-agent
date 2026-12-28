@@ -116,7 +116,7 @@ def _model(tmp_path):
 
 def test_router_prefixes_are_applied_through_every_include(tmp_path):
     model = _model(tmp_path)
-    assert model.files_skipped == [], "a file with newer syntax is still read"
+    assert model.files_skipped == {}, "a file with newer syntax is still read"
     assert sorted(f"{r.method} {r.path}" for r in model.routes) == [
         "DELETE /api/v2/notes/{id}", "GET /api/v2/notes/", "GET /api/v2/notes/{id}", "PATCH /api/v2/me",
         "POST /api/v2/admin/purge", "POST /api/v2/feedback", "POST /api/v2/login/access-token",

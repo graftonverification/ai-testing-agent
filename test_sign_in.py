@@ -127,6 +127,7 @@ def test_one_role_failing_does_not_stop_the_other(site, monkeypatch):
     cells = {(c.role, c.path): c.verdict for c in run.cells}
     assert cells[("user", "/me")] == "holds" and cells[("admin", "/me")] == "not run"
     assert any(line.startswith("Sign-in:") for line in run.needs_person)
+    assert not run.ok and any("role admin: the sign-in was turned down" in line for line in run.report.not_done)
 
     monkeypatch.delenv("ALICE_PASSWORD")
     run = agent.run(site)

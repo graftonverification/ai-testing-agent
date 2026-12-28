@@ -53,8 +53,13 @@ jobs:
 What it does:
 
 - The base audit is allowed to fail (`|| true`): the main branch may have known problems.
-- The second audit fails the job only when the pull request adds something that is wrong
-  now. New "likely" and "unclear" items are shown but do not fail it.
+- The second audit fails the job when the pull request adds something that is wrong now
+  (exit code 1). New "likely" and "unclear" items are shown but do not fail it.
+- It also fails when part of the application could not be examined this time (exit code 3): a
+  file with a syntax error, a file larger than 1 MB, a broken API spec, or a layer that was
+  there before and is not found now. The findings from there are gone too, and that does not
+  mean they are fixed. If the change is intended, for example the frontend moved to another
+  repository, a person can merge it: the next baseline is made without that part.
 - The result appears on the run's summary page.
 
 ## Add your requirements and permissions
@@ -68,6 +73,14 @@ python tool/cli.py audit "$APP_DIR" -r docs/requirements.md -p permissions.yaml 
 
 ## What a pass means
 
-The change added no finding that is wrong now. It does not mean the application is right:
-the audit reads declarations and data access, not all of a handler's logic, and it does not
-run anything.
+The change added no finding that is wrong now, and the audit could read everything it read
+before. It does not mean the application is right: the audit reads declarations and data
+access, not all of a handler's logic, and it does not run anything.
+
+What the audit could not read before the change either is named in the report and does not
+fail it. When fewer routes, calls, spec operations or tables were found than before, the
+report gives both numbers, because code the audit no longer understands looks like code that
+was removed.
+
+With `--save` in the same command, the new baseline is written only if everything was
+examined. Otherwise the same gap would pass the next time.

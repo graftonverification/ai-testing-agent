@@ -25,6 +25,16 @@ what it does, what it will not do, and what it has and has not been tried on.
 Each step that cannot run says why and is listed as not run. The report's verdict says how
 many of the checks did not run, so a partial run cannot pass for a full one.
 
+| Exit code | Meaning |
+|---|---|
+| 0 | Nothing is wrong in what was checked, and everything you asked for was carried out. |
+| 1 | Something is wrong now. |
+| 2 | The run did not start: a file or an option cannot be used. |
+| 3 | Nothing wrong was found, but something you asked for was not carried out: nothing answered at the address, a sign-in failed, a test run broke off, the journeys file has a mistake, or a fault the memory knows of was not tested again. This is not a pass, and the report says so in its first line. |
+
+A single check that could not run, for example because a role has no token or writes are not
+allowed, does not change the exit code. The report lists it under "Needs a person".
+
 ## Sorting a finding
 
 The audit reads source, so a finding is a suspicion. The agent asks the running system.
@@ -144,25 +154,29 @@ its repository or its CI cache. With it the report opens its findings with what 
 
 | | Meaning |
 |---|---|
-| **Fixed** | wrong last time, not wrong now |
+| **Fixed** | wrong last time, looked at again, and not wrong now |
 | **New** | wrong now, not wrong last time |
 | **Back again** | wrong now, fine last time, wrong in an earlier run: a fix that came undone |
 | **Still wrong** | wrong both times, with the date it was first seen |
 | **Stopped running** | checked last time, not run this time |
 
 "Stopped running" is reported because a check that quietly stops running looks, in a pass
-count, exactly like a check that passes. A fault whose test did not run this time is never
-listed as fixed.
+count, exactly like a check that passes. A fault whose test did not run this time, or whose
+file could not be read, is never listed as fixed. It stays on the list, with the date it was
+last seen, until a run has looked again, and until then a run is not a pass. If you took the
+check out on purpose, start a new memory file.
 
-The file holds names and states only (a finding's title, a permission cell, wrong or fine or
-not run), the date and the application's commit. No source, no request, no sign-in. The last
-50 runs are kept. A file that is not an agent memory is refused and left untouched.
+The file holds names, states and counts only: a finding's title, a permission cell or a
+journey, whether it was wrong, fine or not run, which checks ran, which files could not be
+read, how much was found of each layer, the date and the application's commit. No source, no
+request, no sign-in. The last 50 runs are kept. A file that is not an agent memory, or is from
+an earlier version, is refused and left untouched.
 
 ## Rules
 
 - **A model proposes; a request or a person decides.** A model never sets a verdict.
-- **No answer is not evidence.** If nothing answers at the address, the test step fails and
-  no finding is confirmed or cleared.
+- **No answer is not evidence.** If nothing answers at the address, the test step fails, no
+  finding is confirmed or cleared, no journey is tried, and the run is not a pass.
 - **It sends requests only where it may.** On this machine freely. Any other machine needs
   `--authorization` with who gave written permission and where it is filed, at least ten
   characters; the text is recorded in the report. An address with a user name or password in

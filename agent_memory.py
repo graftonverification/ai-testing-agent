@@ -11,14 +11,16 @@ journey. Nothing else: no source, no request bodies, no cookie or token, no find
 
 From the last record and this run the agent reports:
 
-    fixed            wrong last time, not wrong now
+    fixed            wrong last time, looked at again, and not wrong now
     new              wrong now, not wrong last time
     back again       wrong now, fine last time, and wrong in an earlier run: a fix that came undone
     still wrong      wrong both times, with the date it was first seen
     stopped running  checked last time, not run this time: the check was lost, not passed
 
 "Stopped running" matters as much as the others. A check that quietly stops running looks,
-in a pass count, exactly like a check that passes.
+in a pass count, exactly like a check that passes. So each record also says what the run looked
+at: which checks ran, which files could not be read and how much was found of each layer. A fault
+that is gone counts as fixed only if this run would have found it again.
 """
 
 from __future__ import annotations
@@ -31,9 +33,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-FORMAT = "ata-agent-memory/1"
+FORMAT = "ata-agent-memory/2"        # 1 did not say what a run looked at
 KEEP = 50
 WRONG, FINE, NOT_RUN = "wrong", "fine", "not run"
+# Which checks have to run again before a fault that is gone counts as fixed, by the source of the finding.
+NEEDS = {
+    "Source": ("Source audit", "Requirements against code", "Permissions table against code"),
+    "Browser": ("Browser check",),
+    "Tests": ("Tests against requirements", "Whether each test can fail"),
+}
 
 
 @dataclass
@@ -45,6 +53,7 @@ class Changes:
     back_again: List[str] = field(default_factory=list)
     still_wrong: List[Tuple[str, str]] = field(default_factory=list)      # (what, first seen)
     stopped_running: List[str] = field(default_factory=list)
+    not_retested: List[str] = field(default_factory=list)                 # the faults among them
     runs_remembered: int = 0
 
 
@@ -66,14 +75,15 @@ def _where(where: str) -> str:
 
 
 def snapshot(run, app_path: str, today: Optional[datetime.date] = None) -> dict:
-    """This run as a record: one state per thing checked. Names and states only."""
+    """This run as a record: one state per thing checked, and what it looked at. Names, states and counts only."""
     states: Dict[str, str] = {}
+    found_by: Dict[str, str] = {}
     for item in run.report.items:
-        if item.source == "Permissions test":
-            continue                                       # recorded below, once, as a cell
+        if item.source in ("Permissions test", "Journey"):
+            continue                                       # recorded below, once, as a cell or a journey
         key = f"finding: {item.title} [{_where(item.where)}]"
         if item.group == "wrong_now":
-            states[key] = WRONG
+            states[key], found_by[key] = WRONG, item.source
         else:
             states.setdefault(key, item.group)             # likely | unclear: open, not proven wrong
     for finding in run.cleared:
@@ -84,12 +94,45 @@ def snapshot(run, app_path: str, today: Optional[datetime.date] = None) -> dict:
     for cell in run.cells:
         key = f"cell: {cell.role} {'may' if cell.allowed else 'may not'} {cell.method} {cell.path}"
         states[key] = {"holds": FINE, "broken": WRONG}.get(cell.verdict, NOT_RUN)
+    for result in run.journeys:
+        states[f"journey: {result.journey.name}"] = {"passed": FINE, "failed": WRONG}.get(result.outcome, NOT_RUN)
     return {
         "date": (today or datetime.date.today()).isoformat(),
         "commit": _commit(app_path),
         "ok": bool(run.ok),
         "states": dict(sorted(states.items())),
+        "found_by": found_by,
+        "checks_run": sorted(part.name for part in run.report.parts if part.ran),
+        "skipped": sorted(run.audit.model.files_skipped),
+        "layers": run.audit.model.layers(),
     }
+
+
+def _tried_by_name(key: str) -> bool:
+    """A cell or a journey is recorded whenever it is tried. One that is missing was not tried."""
+    return key.startswith(("cell: ", "journey: "))
+
+
+def _looked_for(key: str, now: dict, then: dict) -> bool:
+    """Whether the run `now` would have shown this fault from the run `then`, had it still been there."""
+    if _tried_by_name(key):
+        return False
+    source = then["found_by"].get(key, "Source")
+    if not set(NEEDS.get(source, ())) & set(then["checks_run"]) <= set(now["checks_run"]):
+        return False
+    return source != "Source" or (
+        set(now["skipped"]) <= set(then["skipped"])
+        and all(now["layers"].get(layer) for layer, count in then["layers"].items() if count))
+
+
+def _last_known(key: str, runs: List[dict]) -> Tuple[Optional[str], dict]:
+    """How this stood when it was last settled, and in which run. Runs that did not test it do not count."""
+    for i in range(len(runs) - 1, -1, -1):
+        state = runs[i]["states"].get(key)
+        if state in (WRONG, FINE):
+            gone = any(key not in r["states"] and _looked_for(key, r, runs[i]) for r in runs[i + 1:])
+            return None if gone else state, runs[i]
+    return None, {}
 
 
 def load(path: Path) -> List[dict]:
@@ -100,6 +143,9 @@ def load(path: Path) -> List[dict]:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise MemoryError_(f"the memory file {path} cannot be read: {str(exc)[:100]}") from exc
+    if isinstance(data, dict) and data.get("format") == "ata-agent-memory/1":
+        raise MemoryError_("the memory is from an earlier version, which did not write down what each run looked at. "
+                           f"Choose another file, or delete {path}")
     if not isinstance(data, dict) or data.get("format") != FORMAT or not isinstance(data.get("runs"), list):
         raise MemoryError_(f"{path} is not an agent memory file. Choose another file, or delete this one")
     return [r for r in data["runs"] if isinstance(r, dict) and isinstance(r.get("states"), dict)]
@@ -116,30 +162,38 @@ def _label(key: str) -> str:
 
 
 def compare(now: dict, runs: List[dict]) -> Optional[Changes]:
-    """What changed between the last remembered run and this one. None when nothing is remembered."""
+    """What changed between the remembered runs and this one. None when nothing is remembered."""
     if not runs:
         return None
     last = runs[-1]
     changes = Changes(since=str(last.get("date", "")), commit_then=str(last.get("commit", "")),
                       runs_remembered=len(runs))
-    before, current = last["states"], now["states"]
-    for key, state in current.items():
-        was = before.get(key)
+    for key in sorted(set(now["states"]).union(*(r["states"] for r in runs))):
+        state, was = now["states"].get(key), last["states"].get(key)
+        known, then = _last_known(key, runs)
         if state == WRONG:
-            if was == WRONG:
+            if known == WRONG:
                 first = next((str(r.get("date", "")) for r in runs if r["states"].get(key) == WRONG), changes.since)
                 changes.still_wrong.append((_label(key), first))
-            elif any(r["states"].get(key) == WRONG for r in runs[:-1]):
+            elif any(r["states"].get(key) == WRONG for r in runs):
                 changes.back_again.append(_label(key))
             else:
                 changes.new.append(_label(key))
-        elif state == NOT_RUN and was in (WRONG, FINE):
-            changes.stopped_running.append(f"{_label(key)} (was {was})")
-    for key, was in before.items():
-        if was == WRONG and current.get(key) != WRONG and current.get(key) != NOT_RUN:
-            changes.fixed.append(_label(key))
-        elif key not in current and was in (FINE,) and key.startswith(("test: ", "cell: ")):
-            changes.stopped_running.append(f"{_label(key)} (was {was}, no longer checked)")
+        elif known == WRONG:
+            # It stays on the list until a run has looked again, however many runs that takes.
+            if state == FINE or (state is None and _looked_for(key, now, then)):
+                changes.fixed.append(_label(key))
+                continue
+            changes.not_retested.append(_label(key))
+            if then is not last:
+                changes.stopped_running.append(f"{_label(key)} (was wrong on {then['date']}, not tested since)")
+            else:
+                changes.stopped_running.append(
+                    f"{_label(key)} (was wrong{'' if state == NOT_RUN else ', not tested this time'})")
+        elif was == FINE and state == NOT_RUN:
+            changes.stopped_running.append(f"{_label(key)} (was fine)")
+        elif was == FINE and state is None and (_tried_by_name(key) or key.startswith("test: ")):
+            changes.stopped_running.append(f"{_label(key)} (was fine, no longer checked)")
     return changes
 
 
@@ -161,7 +215,7 @@ def render(changes: Optional[Changes]) -> List[str]:
         ("New", "Wrong now and not wrong last time.", changes.new),
         ("Stopped running", "Checked last time and not run this time. These were not passed; they were lost.",
          changes.stopped_running),
-        ("Fixed", "Wrong last time and not wrong now.", changes.fixed),
+        ("Fixed", "Wrong last time, looked at again, and not wrong now.", changes.fixed),
     ]
     for title, meaning, items in sections:
         if items:
@@ -169,6 +223,6 @@ def render(changes: Optional[Changes]) -> List[str]:
     if changes.still_wrong:
         lines += ["**Still wrong.**", ""]
         lines += [f"- {what} (first seen {first})" for what, first in changes.still_wrong] + [""]
-    lines += [f"{changes.runs_remembered} earlier run(s) are remembered. The memory holds names and states only: "
+    lines += [f"{changes.runs_remembered} earlier run(s) are remembered. The memory holds names, states and counts only: "
               "no source, no request, no sign-in.", ""]
     return lines

@@ -62,13 +62,20 @@ class FullReport:
     requirement_rows: List[List[str]] = field(default_factory=list)   # id, linked to, checked, result, tests
     permissions_table: List[str] = field(default_factory=list)        # Markdown lines
     not_examined: List[str] = field(default_factory=list)
+    not_done: List[str] = field(default_factory=list)   # what was asked for and could not be carried out
 
     def of(self, group: str) -> List[Item]:
         return [i for i in self.items if i.group == group]
 
     @property
     def ok(self) -> bool:
-        return not self.of("wrong_now")
+        """Nothing is wrong in what was checked, and everything that was asked for was carried out."""
+        return not self.of("wrong_now") and not self.not_done
+
+    @property
+    def exit_code(self) -> int:
+        """0 ok, 1 something is wrong now, 3 nothing wrong was found but not all that was asked for was tested."""
+        return 0 if self.ok else 1 if self.of("wrong_now") else 3
 
 
 def build(app_path: str, audit_report: app_audit.AuditReport, browser=None, trace=None, validation=None,
@@ -153,6 +160,7 @@ def build(app_path: str, audit_report: app_audit.AuditReport, browser=None, trac
     if validation is not None:
         if validation.problem:
             report.parts.append(Part("Whether each test can fail", False, f"The run did not complete: {validation.problem}"))
+            report.not_done.append(f"Whether each test can fail: the run did not complete: {validation.problem}")
         else:
             report.parts.append(Part(
                 "Whether each test can fail", True,
@@ -182,6 +190,10 @@ def render_markdown(report: FullReport, extra: Optional[List[str]] = None) -> st
     not_run = [p.name for p in report.parts if not p.ran]
     if wrong:
         verdict = f"**{wrong} thing(s) are wrong now.**"
+        if report.not_done:
+            verdict += " There may be more: not everything that was asked for was tested."
+    elif report.not_done:
+        verdict = "**Not fully tested, so this is not a pass.** Nothing was found wrong in what was checked."
     elif likely:
         verdict = f"**Nothing found wrong now.** {likely} thing(s) are likely to go wrong."
     else:
@@ -195,6 +207,10 @@ def render_markdown(report: FullReport, extra: Optional[List[str]] = None) -> st
         "",
         verdict,
         "",
+    ]
+    if report.not_done:
+        lines += ["Asked for, and not carried out:", ""] + [f"- {item}" for item in report.not_done] + [""]
+    lines += [
         "| | Count |",
         "|---|---|",
         f"| Wrong now | {wrong} |",
