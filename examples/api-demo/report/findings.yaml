@@ -1,0 +1,199 @@
+# The written part of the report. The evidence is not typed here: run_demo.py sends each finding's
+# `steps` to a fresh copy of the application, and the report shows the answers it recorded.
+#
+# covers   what the tool and the tests raised that this finding explains: a part of the tool's line, or
+#          the name of a test. The report is not built unless everything raised is explained once.
+# review   the decision of the person who reviewed the finding. Left out until there is one.
+
+findings:
+  - id: cancel-without-sign-in
+    title: Anyone can cancel any booking without signing in
+    severity: High
+    requirements: [REQ-9]
+    planted: 1
+    tested: A request to cancel Lee's booking, sent with no sign-in at all.
+    expected: The request is refused. A patron must be signed in to cancel, and can cancel only their own booking.
+    happened: The booking was canceled. Booking numbers count up from 1, so one person could cancel every booking in the library.
+    steps:
+      - {as: nobody, request: DELETE /api/bookings/2, show: [id, purpose, status, booked_by]}
+    where: cancel_booking in app.py
+    fix: >
+      Ask for sign-in on this operation, and refuse a patron who does not own the booking. The operation that
+      moves a booking already makes the second check, so the same lines can be used here.
+    covers:
+      - "DELETE /api/bookings/{booking_id}"
+      - test_canceling_without_signing_in_is_turned_down
+      - test_a_patron_cannot_cancel_someone_elses_booking
+
+  - id: read-another-booking
+    title: A patron can read another patron's booking
+    severity: High
+    requirements: [REQ-7]
+    planted: 2
+    tested: Pat, signed in as an ordinary patron, asked for booking 2, which belongs to Lee.
+    expected: The request is refused. A patron can see only their own bookings.
+    happened: The API gave Pat the booking, with Lee's email address and the purpose of the meeting. Pat only had to change the number in the address.
+    steps:
+      - {as: "Pat, a patron", request: GET /api/bookings/2, show: [id, starts_at, purpose, booked_by]}
+    where: read_booking in app.py
+    fix: >
+      Compare the owner of the booking with the person asking, and refuse anyone else except staff. Do it in one
+      shared function, so that reading, moving and canceling cannot drift apart.
+    covers:
+      - "GET /api/bookings/{booking_id}"
+      - test_a_patron_cannot_open_someone_elses_booking
+
+  - id: staff-list-open
+    title: Any patron can open the staff list of every booking
+    severity: High
+    requirements: [REQ-11]
+    planted: 3
+    tested: Pat, signed in as an ordinary patron, asked for the list that is meant for library staff.
+    expected: The request is refused. The list is for staff only.
+    happened: The API gave Pat the whole list, with the email address and the purpose of every booking.
+    steps:
+      - {as: "Pat, a patron", request: GET /api/staff/bookings, show: [id, purpose, booked_by]}
+    where: all_bookings in app.py
+    fix: >
+      Require the staff role on this operation. The operation that adds a room already does (require_staff); this
+      one only checks that the caller is signed in.
+    covers:
+      - "GET /api/staff/bookings"
+      - test_a_patron_cannot_list_every_booking
+
+  - id: calendar-shows-email
+    title: The public calendar shows who made each booking
+    severity: High
+    requirements: [REQ-2]
+    planted: 4
+    tested: The public calendar of room 1, opened with no sign-in.
+    expected: Only the times the room is taken. The calendar never shows who made a booking.
+    happened: Each entry also carried the email address of the person who booked. Anyone can read who booked the room, and for what time.
+    steps:
+      - {as: nobody, request: GET /api/rooms/1/calendar}
+    where: room_calendar and TakenTime in app.py
+    fix: >
+      Take booked_by out of the reply and out of the query behind it. If the calendar was already open to the public,
+      treat those addresses as exposed.
+    covers:
+      - "the backend returns `booked_by`"
+      - test_the_calendar_never_shows_who_booked_or_what_for
+
+  - id: overlapping-bookings
+    title: A room can be booked twice for the same time
+    severity: High
+    requirements: [REQ-5]
+    planted: 5
+    tested: Pat had room 1 from 10:00 to 12:00. Lee asked for the same room from 11:00 to 13:00.
+    expected: The second booking is turned down, because the two overlap by an hour.
+    happened: The second booking was accepted, and both are in the database. A second booking is turned down only when it starts at exactly the same time as the first.
+    steps:
+      - {as: "Lee, another patron", request: POST /api/bookings, json: {room_id: 1, starts_at: "2027-03-01T11:00:00", ends_at: "2027-03-01T13:00:00", purpose: Chess club}, show: [id, room_id, status]}
+      - {sql: "SELECT id, starts_at, ends_at, status FROM bookings WHERE room_id = 1 AND starts_at < '2027-03-01T13:00:00' ORDER BY starts_at"}
+    where: check_room_is_free in app.py
+    fix: >
+      Compare the whole time range: a booking is in the way when it starts before the new one ends and ends after
+      the new one starts. Check and write in one transaction that locks the database first (BEGIN IMMEDIATE in
+      SQLite), so two requests at the same moment cannot both pass. Moving a booking uses the same check.
+    covers:
+      - test_a_booking_that_overlaps_the_end_of_another_is_turned_down
+      - test_a_booking_that_overlaps_the_start_of_another_is_turned_down
+      - test_a_booking_that_surrounds_another_is_turned_down
+
+  - id: moving-always-fails
+    title: Moving a booking to another time always fails
+    severity: Medium
+    requirements: [REQ-8]
+    planted: 6
+    tested: Pat moved their own booking to a free time.
+    expected: The booking moves to the new time.
+    happened: The server failed with error 500, and the booking stayed where it was. The code writes to a column, updated_at, that the database does not have, so every move that should work fails.
+    steps:
+      - {as: "Pat, a patron", request: PATCH /api/bookings/1, json: {starts_at: "2027-03-07T10:00:00", ends_at: "2027-03-07T11:00:00"}}
+      - {sql: "SELECT id, starts_at, ends_at, status FROM bookings WHERE id = 1"}
+    where: move_booking in app.py, bookings in schema.sql
+    fix: >
+      Add the updated_at column to the bookings table with a migration, or stop writing to it. Fix finding
+      {overlapping-bookings} at the same time: moving uses the same check, so once moves work, a booking could be
+      moved on top of another.
+    covers:
+      - "`bookings.updated_at`"
+      - "[PATCH /api/bookings/{booking_id}]"
+      - test_a_patron_can_move_their_own_booking_to_a_free_time
+      - test_moving_a_booking_onto_a_taken_time_is_turned_down
+
+  - id: duplicate-accounts
+    title: Two accounts can have the same email address
+    severity: Medium
+    requirements: [REQ-3]
+    planted: 7
+    tested: Two accounts were opened with the same email address.
+    expected: The second one is turned down, because an email address must be unique.
+    happened: Both were accepted, and the database holds two people with one address. Sign-in looks only at the first, so the second person cannot sign in to their own account.
+    steps:
+      - {as: nobody, request: POST /api/accounts, json: {email: sam@example.com, name: Sam One, password: demo-new-1}}
+      - {as: nobody, request: POST /api/accounts, json: {email: sam@example.com, name: Sam Two, password: demo-new-2}}
+      - {sql: "SELECT id, email, name FROM users WHERE email = 'sam@example.com'"}
+      - {as: nobody, note: with the second person's password, request: POST /api/sign-in, json: {email: sam@example.com, password: demo-new-2}}
+    where: users in schema.sql, open_account in app.py
+    fix: >
+      Find the duplicates that already exist and settle each one by hand, because they may be two different people.
+      Then add a UNIQUE constraint to users.email, and answer 409 when an address is taken, as the API spec already
+      says.
+    covers:
+      - "users.email is unique"
+      - test_a_second_account_with_the_same_email_is_turned_down
+
+  - id: sign-in-expiry-missing
+    title: Sign-in does not say when it expires, although the API spec promises it
+    severity: Low
+    requirements: []
+    planted: 8
+    tested: The reply to a correct sign-in was compared with the API spec.
+    expected: The reply carries access_token and expires_at. The spec lists both as required.
+    happened: The reply had access_token only. A program written from the spec cannot tell when to sign in again.
+    steps:
+      - {as: nobody, request: POST /api/sign-in, json: {email: pat@example.com, password: demo-patron-1}}
+    where: SignedIn in app.py
+    fix: >
+      Add expires_at to the reply. The code already works the time out and then leaves it out of the reply. If it
+      is not meant to be there, take it out of the spec instead.
+    covers:
+      - "the spec promises `expires_at`"
+      - "[POST /api/sign-in]"
+
+# Raised by the tool or the tests, but not faults. Each with the reason.
+not_faults: []
+
+# Planted faults that nothing found. Each with the reason.
+missed:
+  - planted: 9
+    why: >
+      The database schema says a booking belongs to a room. The tool read that, but did not notice that the
+      application never turns the check on. No requirement says what should happen, so no test covered it either. It is
+      the first question at the end of section 5.
+
+not_tested:
+  - "Speed and load: how the API behaves when many people use it at once."
+  - "Two requests at the same moment, such as two people booking the last free hour."
+  - "Attacks beyond who may do what: guessing passwords, stolen or expired sign-ins, harmful input. This was not a security assessment."
+  - "Screens. This application has none, so nothing was opened in a browser."
+  - "How the application is installed, hosted, backed up and logged."
+  - "Whether a booking can be moved onto a taken time. No move can succeed (finding {moving-always-fails}), so the test for this failed for that reason and shows nothing about the rule. 2 checks of the access table were not run for the same reason."
+  - "1 more check of the access table, staff booking a room: an earlier check had already booked that hour, so the answer said nothing about access."
+  - "2 API contract tests on adding a room, because they sign in as a patron, who may not add rooms. Other checks showed that staff can add a room. Nothing checked what happens when that request is incomplete."
+
+# What the requirements leave open. Raised by the assistant that drafted the rule tests.
+questions:
+  - "What should happen when someone books a room that does not exist?"
+  - "May a booking be made, moved or canceled for a time that has already passed?"
+  - "Can a canceled booking be moved, and does that bring it back?"
+  - "Are Sam@example.com and sam@example.com the same account?"
+
+method:
+  - "The tool read the code and compared it with the API spec, the database schema and the requirements. Where a request could settle a suspicion, it sent one to the running application."
+  - "The tool wrote the API contract tests from the API spec."
+  - "An AI assistant drafted the rule tests from the requirements, the API spec and the database schema. It was not shown the code or the list of planted faults."
+  - "Each part ran on its own copy of the application, with a fresh database of made-up people."
+  - "No AI model decided any result. Each result comes from comparing an answer with a written rule."
+  - "Another AI assistant helped write the application, the planted faults, and the wording, severity and suggested fixes in this report. That one knew the faults."

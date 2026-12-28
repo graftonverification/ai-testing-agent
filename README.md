@@ -236,6 +236,9 @@ environment only.
 python cli.py agent path/to/app -r requirements.md --url http://localhost:8000 --out-dir agent-run
 ```
 
+To see it work, run `python examples/api-demo/run_demo.py`. It starts a small demonstration API
+with planted faults and tests it. The report made from that run is in `examples/api-demo/report`.
+
 The agent does the stages in order and uses what each one learned. It reads the source, then
 takes every finding a request can settle, writes the test, runs it against your test
 environment, and sorts the finding by what happened:

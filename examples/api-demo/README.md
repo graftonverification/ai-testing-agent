@@ -10,6 +10,30 @@ only.
 | `requirements.md` | What it is supposed to do |
 | `permissions.yaml` | Who may do what |
 | `sign-in.yaml` | How the two test accounts sign in |
+| `tests/` | Rule tests: does the running application keep each requirement? |
+| `run_demo.py` | Starts the application and runs everything on it |
+| `results/` | What happened in the recorded run: `results.json`, and the tool's own report |
+| `report/` | The report for a reader (PDF), the findings behind it, and the script that builds it |
+
+## Run it
+
+```bash
+pip install -r examples/api-demo/requirements.txt
+python examples/api-demo/run_demo.py            # run everything and write results/
+python examples/api-demo/run_demo.py --check    # run everything and compare with results/
+python examples/api-demo/run_demo.py --serve    # only start the application, to try it by hand
+```
+
+It takes about a minute. It uses no AI model and sends requests only to this machine, on a free
+port. To build the report again (this needs `pip install playwright` and Google Chrome):
+
+```bash
+python examples/api-demo/report/build_report.py --pdf report.pdf
+```
+
+The evidence in the report is not typed by hand: `run_demo.py` sends the requests of each finding in
+`report/findings.yaml` and records the answers. The report is not built if the tool or a test
+raised something that no finding explains.
 
 ## The planted faults
 
@@ -21,7 +45,7 @@ We put these nine in on purpose. The list was written before any test was run.
 | 2 | A patron can read another patron's booking by changing the number in the address. | `read_booking` |
 | 3 | The staff list of every booking opens for any signed-in patron. | `all_bookings` |
 | 4 | The public calendar gives the email address of the person who booked. | `room_calendar` |
-| 5 | Two bookings can overlap, as long as they do not start at the same minute. | `check_room_is_free` |
+| 5 | Two bookings can overlap, as long as they do not start at exactly the same time. | `check_room_is_free` |
 | 6 | Moving a booking writes to a column, `updated_at`, that the database does not have. It fails every time. | `move_booking` |
 | 7 | Nothing stops two accounts from having the same email address. | `users` in `schema.sql`, `open_account` |
 | 8 | The API spec promises `expires_at` when a person signs in. The reply leaves it out. | `SignedIn` |

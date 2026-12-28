@@ -130,3 +130,11 @@ jobs:
         run: |
           pip install flask requests pytest
           python trials/live_flask.py
+
+      - name: Run the demonstration API and compare with the written record
+        env:
+          AI_AGENT_TELEMETRY: "false"
+        run: |
+          pip install -r examples/api-demo/requirements.txt
+          python examples/api-demo/run_demo.py --check
+          python examples/api-demo/report/build_report.py --check
