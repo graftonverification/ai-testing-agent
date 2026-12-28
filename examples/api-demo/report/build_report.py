@@ -185,12 +185,15 @@ def build(results: dict, written: dict) -> str:
         review = (f"Draft. A person has to confirm or dismiss each finding. {len(decided)} of {len(findings)} have a decision so far.")
     else:
         confirmed = sum(f["review"]["decision"] == "confirmed" for f in findings)
-        review = (f"A person read each finding with its evidence and made a decision: {confirmed} confirmed, "
-                  f"{len(findings) - confirmed} dismissed. The decision is shown with the finding.")
+        dismissed = len(findings) - confirmed
+        days = " and ".join(long_date(date) for date in sorted({str(f["review"]["date"]) for f in findings}))
+        review = (f"On {days}, a person confirmed " + (f"{confirmed} and dismissed {dismissed} of the {len(findings)}" if dismissed
+                  else f"all {len(findings)}") + " findings.")
+    prepared = long_date(max([results["run"]["date"]] + [str(f["review"]["date"]) for f in decided]))
 
     glance = table(
         ["Check", "What it compares", "Checks", "Passed", "Failed", "Not run"],
-        [["Access table", f"Which of {roles} kinds of caller each operation lets in, against the table of who may do what. The rule tests check that patrons reach only their own bookings", len(cells),
+        [["Access table", f"Each operation with {roles} kinds of caller: who gets in? The rule tests check that patrons reach only their own bookings", len(cells),
           sum(c["result"] == "holds" for c in cells), sum(c["result"] == "broken" for c in cells), sum(c["result"] == "not run" for c in cells)],
          ["API contract tests", "Each operation, against the API spec: its status, its required fields, refusing a caller who is not signed in, turning down an empty request",
           len(contract), tally(contract, "passed"), tally(contract, "failed"), tally(contract, "skipped")],
@@ -224,7 +227,7 @@ def build(results: dict, written: dict) -> str:
 <header><p class="label">Demonstration</p>
 <h1>Software and API test report</h1>
 <p class="sub">Room booking API of a made-up town library</p>
-<p class="soft">Prepared {day} by Grafton Verification with Grafton Audit, our testing tool, which is still in development.</p></header>
+<p class="soft">Prepared {prepared} by Grafton Verification with its tool Grafton Audit, still in development.</p></header>
 
 <aside><p><strong>This is a demonstration.</strong> The application, the library and the people in it are made up. No client was involved.
 We wrote the application and put {len(planted())} faults in it on purpose, so we knew where they were. The report shows what you get from a software
@@ -309,7 +312,7 @@ thead th { font-weight: 600; color: #4b5d56; border-bottom: 1pt solid #1e4d3f; }
 h3 .tag { margin-right: 6pt; vertical-align: 1pt; }
 .tag.high { color: #a3271f; } .tag.medium { color: #7a4a00; } .tag.low { color: #4b5d56; }
 .finding { border-top: 1pt solid #1e4d3f; padding-top: 8pt; margin-top: 14pt; }
-.keep, dl > div { break-inside: avoid; }
+.keep, .finding > dl, dl > div { break-inside: avoid; }
 dl { margin: 0; } dd { margin: 0; }
 dl > div { display: grid; grid-template-columns: 1in 1fr; gap: 0 10pt; padding: 3pt 0; }
 dt { font-weight: 600; font-size: 9pt; line-height: 1.65; color: #4b5d56; }

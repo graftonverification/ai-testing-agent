@@ -35,9 +35,26 @@ The evidence in the report is not typed by hand: `run_demo.py` sends the request
 `report/findings.yaml` and records the answers. The report is not built if the tool or a test
 raised something that no finding explains.
 
+## What the run found
+
+The tests found eight of the nine planted faults and raised no false alarms. The tool raised seven by
+itself. Only the rule tests found the overlap (5). Nothing found fault 9. The report says what was
+tested, what happened, how to fix it, and what was not tested:
+[sample-software-test-report.pdf](report/sample-software-test-report.pdf).
+
+- An AI assistant drafted the rule tests from `requirements.md`, `openapi.yaml` and `schema.sql`. It
+  was not shown the code or the list of faults.
+- Another AI assistant helped write the application, the faults, and the wording, severity and fixes
+  in the report. That one knew the faults.
+- A person confirmed all eight findings on December 28, 2026.
+
+We wrote the application and chose the faults, so this does not show how many faults the tool would
+find in another application.
+
 ## The planted faults
 
-We put these nine in on purpose. The list was written before any test was run.
+We put these nine in on purpose. The list was written before any test was run. Afterwards we only made
+the wording of fault 5 more exact.
 
 | | Planted fault | Where |
 |---|---|---|

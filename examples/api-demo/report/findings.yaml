@@ -20,6 +20,7 @@ findings:
     fix: >
       Ask for sign-in on this operation, and refuse a patron who does not own the booking. The operation that
       moves a booking already makes the second check, so the same lines can be used here.
+    review: {decision: confirmed, date: 2026-12-28, reason: The recorded answer shows the fault.}
     covers:
       - "DELETE /api/bookings/{booking_id}"
       - test_canceling_without_signing_in_is_turned_down
@@ -39,6 +40,7 @@ findings:
     fix: >
       Compare the owner of the booking with the person asking, and refuse anyone else except staff. Do it in one
       shared function, so that reading, moving and canceling cannot drift apart.
+    review: {decision: confirmed, date: 2026-12-28, reason: The recorded answer shows the fault.}
     covers:
       - "GET /api/bookings/{booking_id}"
       - test_a_patron_cannot_open_someone_elses_booking
@@ -57,6 +59,7 @@ findings:
     fix: >
       Require the staff role on this operation. The operation that adds a room already does (require_staff); this
       one only checks that the caller is signed in.
+    review: {decision: confirmed, date: 2026-12-28, reason: The recorded answer shows the fault.}
     covers:
       - "GET /api/staff/bookings"
       - test_a_patron_cannot_list_every_booking
@@ -75,6 +78,7 @@ findings:
     fix: >
       Take booked_by out of the reply and out of the query behind it. If the calendar was already open to the public,
       treat those addresses as exposed.
+    review: {decision: confirmed, date: 2026-12-28, reason: The recorded answer shows the fault.}
     covers:
       - "the backend returns `booked_by`"
       - test_the_calendar_never_shows_who_booked_or_what_for
@@ -95,6 +99,7 @@ findings:
       Compare the whole time range: a booking is in the way when it starts before the new one ends and ends after
       the new one starts. Check and write in one transaction that locks the database first (BEGIN IMMEDIATE in
       SQLite), so two requests at the same moment cannot both pass. Moving a booking uses the same check.
+    review: {decision: confirmed, date: 2026-12-28, reason: The recorded answer shows the fault.}
     covers:
       - test_a_booking_that_overlaps_the_end_of_another_is_turned_down
       - test_a_booking_that_overlaps_the_start_of_another_is_turned_down
@@ -116,6 +121,7 @@ findings:
       Add the updated_at column to the bookings table with a migration, or stop writing to it. Fix finding
       {overlapping-bookings} at the same time: moving uses the same check, so once moves work, a booking could be
       moved on top of another.
+    review: {decision: confirmed, date: 2026-12-28, reason: The recorded answer shows the fault.}
     covers:
       - "`bookings.updated_at`"
       - "[PATCH /api/bookings/{booking_id}]"
@@ -140,6 +146,7 @@ findings:
       Find the duplicates that already exist and settle each one by hand, because they may be two different people.
       Then add a UNIQUE constraint to users.email, and answer 409 when an address is taken, as the API spec already
       says.
+    review: {decision: confirmed, date: 2026-12-28, reason: The recorded answer shows the fault.}
     covers:
       - "users.email is unique"
       - test_a_second_account_with_the_same_email_is_turned_down
@@ -158,6 +165,7 @@ findings:
     fix: >
       Add expires_at to the reply. The code already works the time out and then leaves it out of the reply. If it
       is not meant to be there, take it out of the spec instead.
+    review: {decision: confirmed, date: 2026-12-28, reason: The recorded answer shows the fault.}
     covers:
       - "the spec promises `expires_at`"
       - "[POST /api/sign-in]"
