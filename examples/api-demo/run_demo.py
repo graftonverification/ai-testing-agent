@@ -92,15 +92,19 @@ class Running:
         self.__exit__()
         raise SystemExit("the application did not start")
 
-    def __exit__(self, *exc) -> None:
+    def stop(self) -> None:
         self.process.terminate()
         self.process.wait(timeout=10)
+
+    def __exit__(self, *exc) -> None:
+        self.stop()
         self.log.close()
         self.folder.cleanup()
 
     def errors(self) -> list:
-        """The errors the application wrote in its own log, last line of each."""
-        self.log.flush()
+        """The errors the application wrote in its own log, last line of each. This stops it first:
+        it sends its answer before it writes the error down, so only then is the log complete."""
+        self.stop()
         text = Path(self.log.name).read_text(encoding="utf-8")
         return list(dict.fromkeys(re.findall(r"^[\w.]+Error: .*$", text, re.MULTILINE)))
 
@@ -188,8 +192,9 @@ def replay(steps: list) -> list:
                               for k, v in d.items()} if isinstance(d, dict) else d
             out.append({"as": who, "request": step["request"], "json": hide(step.get("json")),
                         "status": reply.status_code, "reply": hide(body)})
-        if app.errors():
-            out.append({"log": app.errors()})
+        errors = app.errors()
+        if errors:
+            out.append({"log": errors})
     return json.loads(json.dumps(out))   # tuples become lists, as they are when read back
 
 
