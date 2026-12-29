@@ -353,6 +353,14 @@ def test_a_fault_that_was_likely_and_is_certain_now_is_new(compare):
     assert _titles(change.new) == [NO_PRICE] and not change.ok
 
 
+def test_a_fault_is_not_fixed_when_only_its_server_went_into_a_setting(compare):
+    client = "const http = axios.create({ %s });\n"
+    right = _send("{ title, price }")["web.ts"].replace("add", "full")          # and this one is certain, before and after
+    change = compare(*(_send("{ title }", top=client % options, call="http.post('/api/orders', %s)", more=right)
+                       for options in ("timeout: 1000", "baseURL: API")))
+    assert _titles(change.fixed) == _titles(change.new) == [] and change.unchanged == {"likely": 1}
+
+
 def test_each_address_is_taken_apart_once(compare):
     """Each finding is compared with every address in the source: with 400 of both this took six seconds."""
     routes = "".join(f"@app.post('/api/things{i}')\ndef add{i}():\n    return {{}}\n\n\n" for i in range(60))

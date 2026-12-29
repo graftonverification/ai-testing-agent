@@ -208,6 +208,9 @@ def test_an_address_nobody_can_read_matters_only_on_this_server(model, base, exp
     ("{ baseURL: '/api' }", "http.post('/orders', { title })", [("wrong_now", NO_PRICE)]),
     ("{ baseURL: '/api' }", "http({ url: '/refunds' })", [no_route("GET /api/refunds")]),
     ("{ baseURL: '/api' }", "http.get(`${path}`)", [RUN_TIME]),
+    # What a value puts right behind the base cannot be told: it can be a part of a word, or a whole address.
+    ("{ baseURL: '/api' }", "http.get(`${prefix}orders`)", [RUN_TIME]),
+    ("{ baseURL: '/api/orders' }", "http.get(`${path}/${id}`)", [RUN_TIME]),
     ("{ timeout: 1000 }", "http.get('/api/refunds')", [no_route("GET /api/refunds")]),
     ("", "http.get('/api/refunds')", [no_route("GET /api/refunds")]),
     # The base address is not written there, so it can be any server.
