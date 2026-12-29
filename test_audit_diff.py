@@ -2,15 +2,19 @@
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 import app_audit
 import audit_diff
+import permissions
+import traceability
 
 HERE = Path(__file__).resolve().parent
 DEMO = HERE / "examples" / "audit-demo"
@@ -75,25 +79,22 @@ def test_new_things_to_look_at_do_not_fail_the_change(tmp_path):
 
 
 def test_the_same_finding_twice_counts_twice():
-    class F:
-        def __init__(self, where):
-            self.group, self.title, self.detail, self.where = "likely", "Same title", "", where
+    def report(*places):
+        return app_audit.AuditReport(app_audit.AppModel(""), [
+            app_audit.Finding("likely", "Same title", "", place) for place in places])
 
-    class R:
-        findings = [F("a.py:1"), F("a.py:9")]
-        model = app_audit.AppModel("")
-
-    one = [{"group": "likely", "title": "Same title", "detail": "", "where": "a.py:4"}]
-    change = audit_diff.compare(R, audit_diff.Baseline(one))
+    one = audit_diff.load(audit_diff.to_json(report("a.py:4")))
+    change = audit_diff.compare(report("a.py:1", "a.py:9"), one)
     assert len(change.new) == 1 and change.unchanged == {"likely": 1} and change.fixed == []
 
 
 def test_a_bad_baseline_is_refused():
-    whole = {"format": 2, "findings": [], "skipped": {}, "layers": {}}
+    whole = json.loads(audit_diff.to_json(app_audit.AuditReport(app_audit.AppModel(""))))
     assert audit_diff.load(json.dumps(whole)).findings == []
     for text in ("not json", "{}", json.dumps({**whole, "format": 99}),
                  json.dumps({**whole, "findings": [{"title": "x"}]}), json.dumps({**whole, "skipped": None}),
-                 json.dumps({**whole, "layers": {"backend routes": "many"}})):
+                 json.dumps({**whole, "layers": {"backend routes": "many"}}), json.dumps({**whole, "asked": ["what"]}),
+                 json.dumps({k: v for k, v in whole.items() if k != "read"})):
         with pytest.raises(audit_diff.BaselineError):
             audit_diff.load(text)
     with pytest.raises(audit_diff.BaselineError, match="did not write down what it could not read. Save it again"):
@@ -173,6 +174,13 @@ def test_a_new_file_that_cannot_be_read_is_not_a_pass_either(tmp_path):
         "so there may be more.")
 
 
+def test_a_folder_without_anything_to_read_is_never_a_pass(tmp_path):
+    (tmp_path / "main.go").write_text("package main\n")
+    baseline = audit_diff.load(audit_diff.to_json(_report(tmp_path)))
+    change = audit_diff.compare(_report(tmp_path), baseline)
+    assert not change.ok and change.not_examined == [f"`{tmp_path.name}`: {app_audit.NOTHING_TO_READ}."]
+
+
 def test_what_was_never_read_is_named_but_does_not_fail_every_change(tmp_path):
     app = _copy(tmp_path)
     (app / "frontend" / "src" / "bundle.js").write_text("//" + "x" * 1_000_000)
@@ -203,6 +211,253 @@ def test_an_application_below_a_folder_called_tests_is_read(tmp_path):
     app = tmp_path / "tests" / "app"
     shutil.copytree(DEMO, app)
     assert _report(app).model.layers()["backend routes"] == 5
+
+
+def _after(app, change_it, **inputs):
+    """What the audit says about a change, with the same requirements and permissions unless they are changed."""
+    given = {name: inputs[name] for name in ("requirements", "policy", "links") if name in inputs}
+    baseline = audit_diff.load(audit_diff.to_json(app_audit.audit(app_audit.build_model(str(app)), **given)))
+    change_it(app)
+    given.update({name[4:]: value for name, value in inputs.items() if name.startswith("now_")})
+    return audit_diff.compare(app_audit.audit(app_audit.build_model(str(app)), **given), baseline)
+
+
+def _titles(findings):
+    return [f["title"] for f in findings]
+
+
+REQUIREMENTS = """\
+- REQ-1: Only a signed-in customer can cancel an order with DELETE /api/orders/{order_id}.
+- REQ-2: The email address of a customer must be unique (customers.email).
+- REQ-3: A customer can print an order with GET /api/orders/{order_id}/print.
+"""
+RULES = """\
+roles: [anonymous, customer, admin]
+rules:
+  - route: DELETE /api/orders/{order_id}
+    allow: [customer, admin]
+"""
+
+
+_requirements, _rules = traceability.extract_requirements, permissions.load
+
+
+def _nothing(app):
+    """The application stays as it is. Only what the audit is given changes."""
+
+
+def test_a_fault_nobody_asks_about_any_more_is_not_called_fixed(tmp_path):
+    asked, rules, app = _requirements(REQUIREMENTS), _rules(RULES), _copy(tmp_path)
+    same = _after(app, _nothing, requirements=asked, policy=rules, now_requirements=asked[1:])
+    # The permissions table still asks for sign-in on this route, so that fault is still reported.
+    assert same.ok and same.fixed == [] and same.gone == []
+
+    loose = _after(app, _nothing, requirements=asked, policy=rules, now_requirements=asked[1:], now_policy=_rules(
+        RULES.replace("[customer, admin]", "[anonymous, customer, admin]")))
+    assert not loose.ok and loose.fixed == [] and loose.not_examined == [
+        "REQ-1: sign-in: DELETE /api/orders/{order_id}. This was asked before, and not this time.",
+        "permissions table: refuse anonymous: DELETE /api/orders/{order_id}. This was asked before, and not this time."]
+
+    # A route that was promised and is still missing, and a column that still has no unique constraint.
+    fewer = _after(app, _nothing, requirements=asked, now_requirements=asked[:1])
+    assert not fewer.ok and fewer.fixed == [] and [q.split(". ")[0] for q in fewer.not_examined] == [
+        "REQ-2: unique: customers.email", "REQ-3: route: GET /api/orders/{order_id}/print"]
+    assert len(fewer.gone) == len(_titles(fewer.gone)) >= 1
+
+    # Without the files nothing is asked: one line for each file.
+    without = _after(app, _nothing, requirements=asked, policy=rules, now_requirements=None, now_policy=None)
+    assert not without.ok and without.fixed == [] and without.not_examined == [
+        "No requirements were given (--requirements). The earlier audit had them.",
+        "No permissions table was given (--permissions). The earlier audit had one."]
+    assert "No links file was given (--links). The earlier audit had one." in _after(
+        app, _nothing, links=[], now_links=None).not_examined
+
+
+def test_a_question_about_something_that_was_removed_need_not_be_asked_again(tmp_path):
+    asked = _requirements(REQUIREMENTS)
+
+    def remove_the_route(app):
+        backend = app / "backend" / "app.py"
+        before, rest = backend.read_text().split('@app.delete("/api/orders/{order_id}")', 1)
+        backend.write_text(before + "@app." + rest.split("@app.", 1)[1])
+
+    change = _after(_copy(tmp_path), remove_the_route, requirements=asked, now_requirements=asked[1:])
+    assert change.not_examined == [] and any("DELETE /api/orders/{order_id}" in t for t in _titles(change.fixed))
+
+
+def test_a_requirement_that_moved_or_was_renamed_is_the_same_question(tmp_path):
+    asked, app = _requirements(REQUIREMENTS), _copy(tmp_path)
+    moved = _requirements("# Orders\n\nA new line.\n\n" + REQUIREMENTS)
+    change = _after(app, _nothing, requirements=asked, now_requirements=moved)
+    assert change.ok and change.new == [] and change.fixed == []
+    renamed = _requirements(REQUIREMENTS.replace("REQ-1", "REQ-9"))
+    change = _after(app, _nothing, requirements=asked, now_requirements=renamed)
+    assert change.not_examined == [] and change.gone == [] and change.fixed == [], "still asked, and still wrong"
+
+
+def _move_the_addresses(app):
+    api = app / "frontend" / "src" / "api.js"
+    api.write_text(re.sub(r"fetch\((`[^`]*`|'[^']*'|\"[^\"]*\")", "fetch(address", api.read_text())
+                   + "\nexport const ping = () => fetch('/api/orders');\n")
+
+
+def _move_the_statements(app):
+    backend = app / "backend" / "app.py"
+    backend.write_text(re.sub(r'execute\(\s*"[^"]*"', "execute(STATEMENTS.pop()", backend.read_text()))
+
+
+@pytest.mark.parametrize("hide, relied_on, said", [
+    (_move_the_addresses, "requests", "more frontend request(s) whose address is not written in the source."),
+    (_move_the_statements, "statements",
+     "more place(s) in the backend where the database statement could not be followed."),
+])
+def test_what_the_source_no_longer_shows_is_not_called_fixed(tmp_path, hide, relied_on, said):
+    change = _after(_copy(tmp_path), hide)
+    assert not change.ok and any(line.endswith(said) for line in change.not_examined)
+    assert len([f for f in change.gone if f["relies_on"] == relied_on]) >= 2
+    assert relied_on not in {f["relies_on"] for f in change.fixed}
+
+
+def test_one_more_unreadable_address_does_not_stop_a_change_that_fixes_nothing(tmp_path):
+    def one_more(app):
+        api = app / "frontend" / "src" / "api.js"
+        api.write_text(api.read_text() + "export const any = (address) => fetch(address);\n")
+
+    change = _after(_copy(tmp_path), one_more)
+    assert change.ok and change.not_examined == []
+
+
+def test_a_fault_in_a_part_the_earlier_audit_could_not_read_is_not_called_new(tmp_path):
+    app = _copy(tmp_path)
+    source = (app / "backend" / "app.py").read_text()
+    _broken(app)
+    change = _after(app, lambda app: (app / "backend" / "app.py").write_text(source))
+    assert not change.ok and change.new == [] and len(change.unknown_faults) >= 5
+    text = audit_diff.render_markdown(change)
+    assert text.splitlines()[2] == (
+        f"**Not fully compared, so this is not a pass.** {len(change.unknown_faults)} thing(s) are wrong now in a part "
+        "the earlier audit could not read. Nobody can say whether this change added them.")
+    assert f"## Could not be examined before ({len(change.unknown_before)})" in text and "## New" not in text
+
+    # A fault in a file that was read before is new, whatever else was repaired.
+    _broken(app)
+
+    def repair_and_break(app):
+        (app / "backend" / "app.py").write_text(source)
+        with (app / "frontend" / "src" / "api.js").open("a") as api:
+            api.write("export const x = () => fetch('/api/nowhere');\n")
+
+    (app / "backend" / "other.py").write_text(source.replace("/api/orders", "/api/other"))
+    mixed = _after(app, repair_and_break)
+    assert _titles(mixed.new_faults) == ["The frontend calls GET /api/nowhere, which no backend route defines"]
+    assert mixed.unknown_faults and "more are in a part the earlier audit could not read." in (
+        audit_diff.render_markdown(mixed).splitlines()[2])
+
+
+def test_the_same_gap_under_another_name_is_not_a_new_gap(tmp_path):
+    app, large = _copy(tmp_path), "//" + "x" * 1_000_000
+    bundles = app / "frontend" / "src"
+    (bundles / "main.3f2a.js").write_text(large)
+
+    def build_again(app):
+        (bundles / "main.3f2a.js").rename(bundles / "main.77c0.js")
+
+    change = _after(app, build_again)
+    assert change.ok and change.never_examined == ["`frontend/src/main.77c0.js` (larger than 1 MB)"]
+
+    def one_more(app):
+        (bundles / "second.js").write_text(large)
+
+    assert _after(app, one_more).not_examined == ["`frontend/src/second.js`: larger than 1 MB."]
+
+    def take_the_name_of_a_file_that_was_read(app):
+        (bundles / "main.77c0.js").unlink()
+        (bundles / "api.js").write_text((bundles / "api.js").read_text() + large)
+
+    assert _after(app, take_the_name_of_a_file_that_was_read).not_examined[0] == "`frontend/src/api.js`: larger than 1 MB."
+
+
+@pytest.mark.parametrize("name", ["app.py", "api.js", "schema.sql", "openapi.yaml"])
+def test_a_byte_order_mark_hides_nothing(tmp_path, name):
+    def save_with_a_mark(app, encoding):
+        path = next(app.rglob(name))
+        path.write_text(path.read_text(), encoding=encoding)
+
+    for encoding in ("utf-8-sig", "utf-16"):
+        change = _after(_copy(tmp_path / encoding), lambda app: save_with_a_mark(app, encoding))
+        if name == "app.py" and encoding == "utf-16":                 # Python cannot run such a file either
+            assert "`backend/app.py`: not text this audit can read." in change.not_examined and change.fixed == []
+        else:
+            assert change.ok and change.new == [] and change.fixed == [], (name, encoding)
+
+
+def _on_one_line(app, spec):
+    (app / "openapi.json").write_text(json.dumps(spec))
+
+
+def _large(app, spec):
+    (app / "openapi.json").write_text(json.dumps({**spec, "x": "x" * 1_000_000}, sort_keys=True))
+
+
+def _in_parts(app, spec):
+    (app / "parts").mkdir()
+    for i, (path, item) in enumerate(list(spec["paths"].items())):
+        (app / "parts" / f"{i}.yaml").write_text(yaml.safe_dump(item))
+        spec["paths"][path] = {"$ref": f"./parts/{i}.yaml"}
+    (app / "openapi.yaml").write_text(yaml.safe_dump(spec))
+
+
+def _with_a_part_missing(app, spec):
+    _in_parts(app, spec)
+    (app / "parts" / "0.yaml").unlink()
+
+
+@pytest.mark.parametrize("write, said", [
+    (_on_one_line, None), (_in_parts, None), (_large, "`openapi.json`: larger than 1 MB."),
+    (_with_a_part_missing, "`openapi.yaml`: an API spec of which 1 part(s) could not be read."),
+])
+def test_a_spec_is_read_or_named_however_it_is_written(tmp_path, write, said):
+    app = _copy(tmp_path)
+    (app / "second.yaml").write_text("openapi: 3.0.0\npaths:\n  /api/orders:\n    get: {responses: {}}\n")
+
+    def rewrite(app):
+        spec = yaml.safe_load((app / "openapi.yaml").read_text())
+        (app / "openapi.yaml").unlink()
+        write(app, spec)
+
+    change = _after(app, rewrite)
+    spec_findings = [f for f in change.fixed if "spec" in f["title"].lower()]
+    if said is None:
+        assert change.not_examined == [] and all(f["where"] == "openapi.yaml" for f in spec_findings), "only the file differs"
+    else:
+        assert said in change.not_examined and change.fixed == []
+
+
+@pytest.mark.parametrize("name, text", [
+    ("chart/values.yaml", "swagger: {{ .Values.swagger }}\npaths: [\n"),
+    ("deploy.yaml", "kind: Service\nmetadata: {labels: {swagger: 'yes'}}\n---\nkind: Deployment\n"),
+    ("mkdocs.yml", "plugins:\n  - openapi: !!python/name:x\n"),
+    ("tests/fixtures/broken.yaml", "openapi: 3.0.0\npaths: [\n"),
+    ("backend/.#app.py", "def (:\n"),
+])
+def test_a_file_that_is_no_part_of_the_application_does_not_stop_a_change(tmp_path, name, text):
+    def add(app):
+        (app / name).parent.mkdir(parents=True, exist_ok=True)
+        (app / name).write_text(text)
+
+    change = _after(_copy(tmp_path), add)
+    assert change.ok and change.not_examined == []
+
+
+def test_a_spec_with_a_mistake_in_it_does_not_stop_the_audit(tmp_path):
+    app = _copy(tmp_path)
+    spec = yaml.safe_load((app / "openapi.yaml").read_text())
+    for wrong in (None, 7, "text", [], [None], {"a": None}):
+        for path in list(spec["paths"]):
+            broken = json.loads(json.dumps(spec))
+            broken["paths"][path] = {"get": wrong, "post": {"parameters": wrong, "requestBody": wrong, "responses": wrong}}
+            (app / "openapi.yaml").write_text(yaml.safe_dump(broken))
+            assert _report(app).model.spec_operations
 
 
 def test_a_layer_of_which_less_was_found_is_pointed_out(tmp_path):

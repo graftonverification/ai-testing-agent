@@ -39,6 +39,10 @@ _WHERE = re.compile(r"\bWHERE\b(.*?)(?:\bGROUP\s+BY\b|\bORDER\s+BY\b|\bLIMIT\b|\
 _COMPARED = re.compile(r"(?:\b\w+\.)?\b([A-Za-z_]\w*)\s*(?:=|!=|<>|<=|>=|<|>|\bIN\b|\bLIKE\b|\bIS\b|\bBETWEEN\b)", re.IGNORECASE)
 _SQL_WORDS = {"and", "or", "not", "null", "true", "false", "where", "select", "from", "set", "in", "is", "like"}
 
+# Calls that run a statement, and the ORM's own words for building one: db.execute(select(Item)).
+_RUNS_STATEMENT = _RUNS_SQL - {"text", "fetch", "raw"}
+_BUILDS_STATEMENT = {"select", "insert", "update", "delete", "query", "select_from"}
+
 _ORM_READ = {"query", "select", "select_from", "get", "scalars", "get_or_404"}
 _ORM_WRITE = {"add", "merge", "insert", "update", "delete", "add_all"}
 
@@ -66,6 +70,9 @@ class HandlerData:
     # A column that is only selected or assigned has not been checked.
     checked: Set[str] = field(default_factory=set)
     functions_followed: int = 0
+    # Places, as (file, line), where the database is asked something this reader could not follow:
+    # the statement is kept elsewhere, or two functions of the project share the name that is called.
+    unreadable: Set[Tuple[str, int]] = field(default_factory=set)
 
 
 # ── SQL text ──────────────────────────────────────────────────────────────────
@@ -215,6 +222,16 @@ def _orm_accesses(call: ast.Call, file: str, variables: Optional[Dict[str, str]]
     return out
 
 
+def _statement_is_here(node: ast.AST, assigned: Dict[str, ast.AST]) -> bool:
+    """True when the statement a call runs can be read in this function: its text, or an ORM query."""
+    for _ in range(4):
+        if not (isinstance(node, ast.Name) and node.id in assigned):
+            break
+        node = assigned[node.id]                             # query = "SELECT ..."; db.execute(query)
+    return any(_sql_text(part, any_case=True) is not None
+               or (isinstance(part, ast.Call) and _last(part.func) in _BUILDS_STATEMENT) for part in ast.walk(node))
+
+
 def _walk_own(func: ast.AST):
     """Nodes of a function, without the bodies of functions defined inside it."""
     stack = list(ast.iter_child_nodes(func))
@@ -249,6 +266,8 @@ def handler_data(func: ast.AST, file: str, index: FunctionIndex) -> HandlerData:
                 data.checked.update(access.filters)
             data.accesses.extend(found)
         nodes = sorted(_walk_own(node), key=lambda n: (getattr(n, "lineno", 0), getattr(n, "col_offset", 0)))
+        assigned = {n.targets[0].id: n.value for n in nodes
+                    if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)}
         for child in nodes:
             if isinstance(child, ast.Name):
                 data.names.add(child.id)
@@ -281,6 +300,8 @@ def handler_data(func: ast.AST, file: str, index: FunctionIndex) -> HandlerData:
                     for sub in ast.walk(child.args[0]):
                         consumed.add(id(sub))
                     record(direct, child.lineno)
+                elif _last(child.func) in _RUNS_STATEMENT and not _statement_is_here(child.args[0], assigned):
+                    data.unreadable.add((where, child.lineno))
             if isinstance(child, (ast.Constant, ast.JoinedStr, ast.BinOp, ast.Call)) and id(child) not in consumed:
                 sql = _sql_text(child)
                 if sql is not None:
@@ -300,6 +321,8 @@ def handler_data(func: ast.AST, file: str, index: FunctionIndex) -> HandlerData:
                 # Follow a call only when the project defines exactly one function of that name.
                 if len(targets) == 1 and targets[0][1] is not node:
                     visit(targets[0][1], targets[0][0], depth + 1)
+                elif len(targets) > 1:
+                    data.unreadable.add((where, child.lineno))
 
     visit(func, file, 0)
     return data

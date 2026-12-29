@@ -103,6 +103,27 @@ def test_with_nothing_but_source_the_report_says_what_is_missing(tmp_path):
     assert "## Requirements" not in text and "## Permissions" not in text
 
 
+def test_what_was_asked_for_and_not_carried_out_is_named_and_is_not_a_pass(tmp_path):
+    (tmp_path / "app.py").write_text("@app.get('/x')\ndef x(user=Depends(current_user)): ...\n")
+    for n in range(12):
+        (tmp_path / f"broken{n:02}.py").write_text("def broken(:\n")
+    audit = app_audit.audit(app_audit.build_model(str(tmp_path)))
+    report = full_report.build(str(tmp_path), audit)
+    assert report.exit_code == 3 and len(report.not_done) == 11
+    assert report.not_done[0].startswith("Read the source: `broken00.py`: ")
+    assert report.not_done[-1] == "Read the source: and 2 more"
+    text = app_audit.render_markdown(audit)
+    assert audit.exit_code == 3 and text.index("**Not fully read, so this is not a pass.**") < text.index("Read 1 source files")
+
+    fine = app_audit.audit(app_audit.build_model(str(DEMO)))
+    silent = full_report.build(str(DEMO), fine, browser_problem="nothing answered at http://x", tests_given=True)
+    assert silent.not_done == ["Browser check: nothing answered at http://x",
+                               "Tests against requirements: no requirements file was given"]
+    assert "| Browser check | No | nothing answered at http://x |" in full_report.render_markdown(silent)
+    ran = validation.ValidationResult(validated=["t::a"])
+    assert full_report.build(str(DEMO), fine, validation=ran, tests_given=True).not_done == []
+
+
 class _Check(HTMLParser):
     def __init__(self, text):
         super().__init__()
@@ -145,3 +166,34 @@ def test_command_line(tmp_path):
                               cwd=str(HERE)).returncode == 2
     # The older `report` command is still there.
     assert subprocess.run([sys.executable, "cli.py", "report", "--help"], capture_output=True, cwd=str(HERE)).returncode == 0
+
+
+def test_a_command_with_an_empty_option_does_not_start(tmp_path):
+    """--url "$TEST_URL" with the variable not set used to skip the whole check and end like a pass."""
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / "app.py").write_text("@app.get('/about')\ndef about():\n    return {}\n")
+    old = tmp_path / "old.json"
+    old.write_bytes(b"\xff\xfe not text")
+
+    def cli(*args):
+        return subprocess.run([sys.executable, "cli.py", *args], capture_output=True, text=True, cwd=str(HERE))
+
+    for args, said in ((["full-report", str(app), "--url", ""], "--url is empty"),
+                       (["agent", str(app), "--url", ""], "--url is empty"),
+                       (["agent", str(app), "--memory", ""], "--memory is empty"),
+                       (["automate", str(app), "-o", str(tmp_path / "suite"), "--url", ""], "--url is empty"),
+                       (["audit", str(app), "--baseline", ""], "--baseline is empty"),
+                       (["audit", str(app), "--baseline", str(old)], "Cannot use the baseline"),
+                       (["full-report", str(app), "--validate"], "--validate needs --tests"),
+                       (["agent", str(app), "--validate"], "--validate needs --tests"),
+                       (["agent", str(app), "--tests", str(tmp_path / "nope")], "Tests not found"),
+                       (["full-report", str(app), "--tests", str(tmp_path / "nope")], "Tests not found")):
+        run = cli(*args)
+        assert run.returncode == 2 and said in run.stdout + run.stderr, (args, run.stdout, run.stderr)
+
+    silent = cli("full-report", str(app), "--url", "http://127.0.0.1:9")
+    assert silent.returncode == 3 and "Browser check: nothing answered at http://127.0.0.1:9" in silent.stdout
+    assert cli("audit", str(app)).returncode == 0
+    (app / "broken.py").write_text("def broken(:\n")
+    assert cli("audit", str(app)).returncode == 3 and cli("full-report", str(app)).returncode == 3

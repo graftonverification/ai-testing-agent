@@ -11,9 +11,13 @@ pytest test for each finding that a request can settle. Run against a test envir
 
 Three kinds of finding can be tested this way:
 
-    exists             the route answers at all, instead of "not found" or "method not allowed"
+    exists             the route answers at all, instead of "not found" or "method not allowed".
+                       Many servers give every unknown address the same answer: the start page,
+                       a sign-in page, 401. So an address that cannot exist is asked for as well
     refuses_anonymous  a caller who is not signed in is refused
-    owner_only         a signed-in user is refused a row that belongs to someone else
+    owner_only         a signed-in user is refused a row that belongs to someone else. "Not found"
+                       may mean the row is hidden or that there is no such row: it counts as
+                       refused only when the owner of the row is seen to get it
 
 Everything else (a missing foreign key, SQL built from values, a field the backend ignores)
 is listed at the top of the generated file as needing a person or another kind of test.
@@ -29,7 +33,7 @@ tests are skipped unless FINDINGS_ALLOW_WRITES=1 is set. Use a test environment 
 from __future__ import annotations
 
 import re
-from typing import List, Tuple
+from typing import Dict, List, Tuple
 
 import live_checks
 import request_bodies
@@ -58,8 +62,11 @@ Run against a TEST environment only. These tests send real requests.
                             PATH_IDS="item_id=42,user_id=7,email=a@example.com"
     SIGN_IN_PATH            a pattern that matches the sign-in page's address, if a redirect
                             to it is not recognised (default: login, sign-in, sso, authorize)
-    FINDINGS_OTHER_ID       the id of a row that belongs to a DIFFERENT user than the one
-                            the user above; needed by the ownership tests
+    FINDINGS_OTHER_ID       the id of a row that belongs to a DIFFERENT user than the one above;
+                            needed by the ownership tests
+    FINDINGS_OTHER_TOKEN    that other user's bearer token, or FINDINGS_OTHER_COOKIE. Needed when the
+                            application answers "not found" for someone else's row: the test then
+                            reads the row as its owner, to see that it is there
 """
 import os
 import re
@@ -88,7 +95,7 @@ def _send(method, path, credentials=None, path_id=None):
         return response
     except requests.exceptions.RequestException as exc:
         # No answer is not evidence either way: a test fails only when the server answered.
-        pytest.skip("could not reach " + BASE + ": " + type(exc).__name__)
+        pytest.skip(NO_ANSWER + BASE + ": " + type(exc).__name__)
 
 
 def _user(required=True):
@@ -100,6 +107,46 @@ def _user(required=True):
                     "with a session cookie)")
     return headers
 
+
+def _cannot_exist(path):
+    """The same address with its last fixed part changed to one this application cannot have."""
+    parts = path.split("/")
+    for i in range(len(parts) - 1, 0, -1):
+        if parts[i] and not re.search(PARAMETER, parts[i]):
+            return "/".join(parts[:i] + ["ata-no-such-address"] + parts[i + 1:])
+    return path.rstrip("/") + "/ata-no-such-address"
+
+
+def _known_to_the_server(response, method, path):
+    """Skip when the answer does not show that the route exists."""
+    if _answer(response) == "error":
+        pytest.skip("the server failed with " + _said(response) + ", which does not show that the route exists")
+    control = _send(method, _cannot_exist(path), _user(required=False))
+    if control.status_code not in (404, 405, 410):
+        pytest.skip("the server answered " + _said(response) + ", and " + _said(control) + " for an address that "
+                    "cannot exist, so this does not show that the route exists")
+
+
+def _ownership_was_tried(response, path, other):
+    """Skip when the answer does not show whether one user can reach another user's row."""
+    kind, said = _answer(response), _said(response)
+    if response.status_code == 401 or (kind == "refused" and response.status_code != 403):
+        pytest.skip("the sign-in was not accepted (" + said + "), so ownership was not tried")
+    if kind == "error":
+        pytest.skip("the server failed with " + said + ", which shows nothing about access")
+    if kind == "unfinished":
+        pytest.skip("the server turned the request down as incomplete (" + said + ")")
+    if kind == "absent":
+        owner = _credentials(os.environ.get("FINDINGS_OTHER_TOKEN"), os.environ.get("FINDINGS_OTHER_COOKIE"),
+                             os.environ.get("FINDINGS_OTHER_SCHEME"))
+        if not owner:
+            pytest.skip("the server answered " + said + ": the route or the row was not found, or it is hidden. "
+                        "Set FINDINGS_OTHER_TOKEN or FINDINGS_OTHER_COOKIE, the sign-in of the row's owner, to tell which")
+        seen = _send("GET", path, owner, path_id=other)
+        if _answer(seen) != "through":
+            pytest.skip("the server answered " + said + ", and " + _said(seen) + " to the owner of the row: the route "
+                        "or the row was not found. The id in FINDINGS_OTHER_ID may be wrong")
+
 '''
 
 
@@ -107,9 +154,25 @@ def _slug(text: str) -> str:
     return re.sub(r"_+", "_", re.sub(r"\W+", "_", text.lower())).strip("_")
 
 
-def name_of_test(check: str, method: str, path: str) -> str:
-    """The name of the test written for a finding. The same finding always gets the same name."""
-    return f"test_{_slug(check)}_{_slug(method + ' ' + path)}"
+def one_line(text: str) -> str:
+    """Text from the application that is safe in a comment or in a docstring of a generated file."""
+    return " ".join(text.replace("\\", "/").replace('"', "'").split())
+
+
+def names_of_tests(findings: list) -> Dict[Tuple[str, str, str], str]:
+    """(check, method, path) → the name of its test. No two share one: /a-b and /a_b would otherwise."""
+    names: Dict[Tuple[str, str, str], str] = {}
+    for f in findings:
+        key = (f.check, f.method, f.path)
+        if key in names or not (f.check and f.method and f.path):
+            continue
+        name = base = f"test_{_slug(f.check)}_{_slug(f.method + ' ' + f.path)}"
+        number = 1
+        while name in names.values():
+            number += 1
+            name = f"{base}_{number}"
+        names[key] = name
+    return names
 
 
 def generate(findings: list, bodies=None) -> Tuple[str, int, List[str]]:
@@ -124,6 +187,7 @@ def generate(findings: list, bodies=None) -> Tuple[str, int, List[str]]:
             body = request_bodies.find(bodies, finding.method, finding.path)
             if body is not None:
                 used[f"{finding.method} {finding.path}"] = body
+    names = names_of_tests(findings)
     tests: List[str] = []
     untested: List[str] = []
     seen = set()
@@ -138,24 +202,25 @@ def generate(findings: list, bodies=None) -> Tuple[str, int, List[str]]:
         seen.add(key)
         requirements = list(dict.fromkeys(
             f.requirement for f in findings if (f.check, f.method, f.path) == key and f.requirement))
-        name = name_of_test(check, method, path)
         lines = []
         if requirements:
             lines.append(f"# Requirement: {', '.join(requirements)}")
-        lines.append(f"def {name}():")
-        lines.append(f"    \"\"\"Audit finding: {finding.title.replace(chr(92), '/').replace(chr(34), chr(39))}\"\"\"")
+        lines.append(f"def {names[key]}():")
+        lines.append(f'    """Audit finding: {one_line(finding.title)}"""')
+        # The path comes from the application. repr() keeps any quote in it from breaking the file.
         if check == "exists":
             lines += [
                 f"    response = _send({method!r}, {path!r}, _user(required=False))",
-                f"    assert response.status_code not in (404, 405), (",
-                f"        \"{method} {path} is not there: the server answered \" + str(response.status_code))",
+                f"    assert response.status_code not in (404, 405, 410), (",
+                f"        {f'{method} {path} is not there: the server answered '!r} + str(response.status_code))",
+                f"    _known_to_the_server(response, {method!r}, {path!r})",
             ]
         elif check == "refuses_anonymous":
             lines += [
                 f"    response = _send({method!r}, {path!r})",
                 "    _nothing_shown(response, \"FINDINGS_PATH_ID\")",
                 f"    assert _answer(response) == \"refused\", (",
-                f"        \"{method} {path} let a caller through without signing in: \" + _said(response))",
+                f"        {f'{method} {path} let a caller through without signing in: '!r} + _said(response))",
             ]
         elif check == "owner_only":
             lines += [
@@ -164,14 +229,9 @@ def generate(findings: list, bodies=None) -> Tuple[str, int, List[str]]:
                 "    if not other:",
                 "        pytest.skip(\"FINDINGS_OTHER_ID is not set: the id of a row owned by a different user\")",
                 f"    response = _send({method!r}, {path!r}, user, path_id=other)",
-                "    if response.status_code == 401 or (300 <= response.status_code < 400 and _answer(response) == \"refused\"):",
-                "        pytest.skip(\"the sign-in was not accepted (\" + _said(response) + \"), so ownership was not tried\")",
-                "    if _answer(response) == \"error\":",
-                "        pytest.skip(\"the server failed with \" + _said(response) + \", which shows nothing about access\")",
-                "    if _answer(response) == \"unfinished\":",
-                "        pytest.skip(\"the server turned the request down as incomplete (\" + _said(response) + \")\")",
-                "    assert response.status_code in (403, 404), (",
-                f"        \"{method} {path} gave one user another user\'s row: \" + _said(response))",
+                f"    _ownership_was_tried(response, {path!r}, other)",
+                "    assert response.status_code in (403, 404, 405, 410), (",
+                f"        {f'{method} {path} gave one user another user' + chr(39) + 's row: '!r} + _said(response))",
             ]
         else:
             untested.append(finding.title)
@@ -180,6 +240,6 @@ def generate(findings: list, bodies=None) -> Tuple[str, int, List[str]]:
     header = _HEADER.replace("@@HELPERS@@", live_checks.HELPERS).replace("@@BODIES@@", repr(used))
     if untested:
         header += "\n# Findings no test was written for. They need a person, or another kind of test:\n"
-        header += "".join(f"#   - {title}\n" for title in dict.fromkeys(untested))
+        header += "".join(f"#   - {one_line(title)}\n" for title in dict.fromkeys(untested))
     body = "\n\n\n".join(tests)
     return header + ("\n\n" + body + "\n" if tests else ""), len(tests), list(dict.fromkeys(untested))

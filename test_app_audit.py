@@ -146,6 +146,22 @@ def test_a_missing_layer_is_reported_as_not_examined_not_as_clean(tmp_path):
     assert model.calls == [] and [r.path for r in model.routes] == ["/x"]
 
 
+def test_a_plain_audit_is_not_a_pass_when_part_or_all_of_the_application_was_not_read(tmp_path):
+    def audit():
+        report = app_audit.audit(app_audit.build_model(str(tmp_path)))
+        return report.exit_code, report.model.unread()
+
+    (tmp_path / "main.go").write_text("package main\n")            # another language. An empty folder is the same
+    assert audit() == (3, [f"`{tmp_path.name}`: {app_audit.NOTHING_TO_READ}"])
+    (tmp_path / "app.py").write_text("@app.get('/about')\ndef about():\n    return {}\n")
+    large = "x" * app_audit.MAX_FILE_BYTES + "\n"
+    (tmp_path / "bundle.js").write_text("//" + large)              # built, or exported: not the application's own
+    (tmp_path / "dump.sql").write_text("--" + large)
+    assert audit() == (0, [])
+    (tmp_path / "models.py").write_text("#" + large)
+    assert audit() == (3, ["`models.py`: larger than 1 MB"])
+
+
 def test_command_line(tmp_path):
     out = tmp_path / "audit.md"
     proc = subprocess.run(

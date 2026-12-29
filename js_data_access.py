@@ -37,6 +37,9 @@ _STRING = re.compile(r"(['\"`])((?:\\.|(?!\1).)*)\1", re.DOTALL)
 _IDENT = re.compile(r"[A-Za-z_$][\w$]*")
 _CALL = re.compile(r"(?<![.\w$])([A-Za-z_$][\w$]*)\s*\(|\.([A-Za-z_$][\w$]*)\s*\(")
 _COMPARE = re.compile(r"([\w$.?!\[\]'\"]+)\s*(?:===|!==|==|!=)\s*([\w$.?!\[\]'\"]+)")
+# db.query(sql), pool.execute(QUERIES.create): a statement that is run by its name.
+_RUN_BY_NAME = re.compile(r"\.\$?(?:query|execute|raw|queryRawUnsafe|executeRawUnsafe)\s*(?:<[^;(){}]*>)?"
+                          r"\(\s*([A-Za-z_$][\w$.]*)\s*(?:\[[^\]]*\]\s*)?[,)]")
 _KEYWORDS = {"if", "for", "while", "switch", "catch", "function", "return", "await", "typeof", "new", "throw"}
 
 FunctionIndex = Dict[str, List[Tuple[str, str, int]]]   # name → [(file, body, line)]
@@ -109,6 +112,10 @@ def handler_data(body: str, file: str, line: int, index: FunctionIndex) -> data_
                 data.names.update(access.filters)
                 data.checked.update(access.filters)
             data.accesses.extend(found)
+        for m in _RUN_BY_NAME.finditer(text):
+            # const sql = `SELECT ...` in the same function was read above.
+            if not re.search(r"\b(?:const|let|var)\s+" + re.escape(m.group(1)) + r"\s*(?::[^=;]*)?=\s*['\"`]", text):
+                data.unreadable.add((where, start_line + text.count("\n", 0, m.start())))
         for m in _COMPARE.finditer(text):               # existingArticle.author.id !== id
             data.checked.update(_IDENT.findall(m.group(1) + " " + m.group(2)))
         for m in _CALL.finditer(text):

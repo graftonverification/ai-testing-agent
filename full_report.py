@@ -80,8 +80,10 @@ class FullReport:
 
 def build(app_path: str, audit_report: app_audit.AuditReport, browser=None, trace=None, validation=None,
           requirements_given: bool = False, tests_given: bool = False, url: str = "",
-          today: Optional[datetime.date] = None) -> FullReport:
-    """Put the results of every check that was run into one report."""
+          today: Optional[datetime.date] = None, browser_problem: str = "") -> FullReport:
+    """Put the results of every check that was run into one report.
+
+    `browser_problem` says why the browser check was asked for and could not be carried out."""
     report = FullReport(Path(app_path).resolve().name, (today or datetime.date.today()).isoformat())
     model = audit_report.model
 
@@ -92,6 +94,7 @@ def build(app_path: str, audit_report: app_audit.AuditReport, browser=None, trac
     report.items += [Item(f.group, "Source", f.title, f.detail, f.where) for f in audit_report.findings]
     report.not_examined += [f"Source: {n}" for n in audit_report.not_examined
                             if not n.startswith(("Permissions: no table", "Requirements: none were given"))]
+    report.not_done += [f"Read the source: {line}" for line in app_audit.named(model.unread())]
 
     # Requirements against code.
     tests_by_requirement = dict(trace.covered) if trace is not None else {}
@@ -131,8 +134,9 @@ def build(app_path: str, audit_report: app_audit.AuditReport, browser=None, trac
                 "Browser: these backend routes were never seen being called: "
                 + ", ".join(browser.routes_never_seen[:20]) + ".")
     else:
-        report.parts.append(Part("Browser check", False,
+        report.parts.append(Part("Browser check", False, browser_problem or
                                  "No address of a running test environment was given (--url)."))
+        report.not_done += [f"Browser check: {browser_problem}"] if browser_problem else []
 
     # Tests against requirements.
     if trace is not None:
@@ -155,6 +159,9 @@ def build(app_path: str, audit_report: app_audit.AuditReport, browser=None, trac
     else:
         why = ("No requirements file was given." if not requirements_given else "No tests were given (--tests).")
         report.parts.append(Part("Tests against requirements", False, why))
+
+    if tests_given and not requirements_given and validation is None:
+        report.not_done.append("Tests against requirements: no requirements file was given")
 
     # Whether the tests can fail.
     if validation is not None:

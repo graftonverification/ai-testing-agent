@@ -30,12 +30,15 @@ Public API:
 from __future__ import annotations
 
 import ast
+import codecs
 import json
+import mmap
 import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple
+from urllib.parse import unquote
 
 import data_access
 import shapes
@@ -47,6 +50,11 @@ SKIP_DIRS = {
 HTTP_METHODS = ("get", "post", "put", "patch", "delete")
 MUTATING = {"POST", "PUT", "PATCH", "DELETE"}
 MAX_FILE_BYTES = 1_000_000
+TOO_LARGE = "larger than 1 MB"
+NOTHING_TO_READ = "no file in it that this audit can read (Python, JavaScript, TypeScript, SQL or an API spec)"
+# JSON and YAML files with a purpose of their own. None of them is an API spec.
+NOT_A_SPEC = {"package.json", "package-lock.json", "npm-shrinkwrap.json", "composer.json", "composer.lock",
+              "tsconfig.json", "pnpm-lock.yaml"}
 # Names that suggest a route checks who is calling. Evidence, not proof.
 AUTH_WORDS = re.compile(
     r"auth|login|logged|current_user|current_active|get_user|superuser|token|jwt|session|permission|role|admin|"
@@ -117,13 +125,35 @@ class AppModel:
     spec_operations: List[Route] = field(default_factory=list)
     spec_files: List[str] = field(default_factory=list)
     tables: List[Table] = field(default_factory=list)
-    files_read: int = 0
+    names_read: List[str] = field(default_factory=list)          # every file that was read
     files_skipped: Dict[str, str] = field(default_factory=dict)  # path → why it could not be read
+    # Kind → in how many places the source does not show what is asked: "requests" (the frontend builds
+    # the address when it runs) and "statements" (the database is asked something kept elsewhere).
+    unreadable: Dict[str, int] = field(default_factory=dict)
+
+    @property
+    def files_read(self) -> int:
+        return len(self.names_read)
 
     def layers(self) -> Dict[str, int]:
         """How much was found of each layer. Checks that need a layer are skipped when it is empty."""
-        return {"backend routes": len(self.routes), "frontend API calls": len(self.calls),
-                "API spec operations": len(self.spec_operations), "database tables": len(self.tables)}
+        return {"backend routes": len(self.routes), "frontend API calls": len([c for c in self.calls if c.path]),
+                "API spec operations": len(self.spec_operations), "database tables": len(self.tables),
+                "routes with readable data access": len([r for r in self.routes if r.data and r.data.accesses])}
+
+    @staticmethod
+    def matters(name: str, why: str) -> bool:
+        """Whether a file that could not be read holds part of the application.
+
+        A script or a database dump that is only too large does not count: most of those are
+        built or exported, and nearly every application has one."""
+        return why != TOO_LARGE or name.lower().endswith((".py", ".json", ".yaml", ".yml"))
+
+    def unread(self) -> List[str]:
+        """What of the application could not be read, each with the reason. All of it, if there was
+        no file this audit can read: a wrong path, an empty checkout, or another language."""
+        files = [f"`{name}`: {why}" for name, why in self.files_skipped.items() if self.matters(name, why)]
+        return files if files or self.names_read else [f"`{Path(self.root).name}`: {NOTHING_TO_READ}"]
 
 
 @dataclass
@@ -141,8 +171,12 @@ class Finding:
     method: str = ""
     path: str = ""
     requirement: str = ""
-
-
+    # The question of a requirement or of the permissions table that this finding answers, one of
+    # AuditReport.asked. Take the question away and the finding goes too, while the fault stays.
+    asked_by: str = ""
+    # What had to be readable to see this: "requests" or "statements", see AppModel.unreadable.
+    # When the source hides more of them than before, a finding that is gone may only be hidden.
+    relies_on: str = ""
 
 
 @dataclass
@@ -150,6 +184,8 @@ class AuditReport:
     model: AppModel
     findings: List[Finding] = field(default_factory=list)
     not_examined: List[str] = field(default_factory=list)
+    inputs: List[str] = field(default_factory=list)   # which of "requirements", "links", "permissions" were given
+    asked: List[str] = field(default_factory=list)    # what they asked, whatever the answer was
     requirements: Optional[object] = None  # requirements_audit.RequirementsResult, when requirements were given
     policy: Optional[object] = None        # permissions.Policy, when a permissions table was given
 
@@ -159,6 +195,11 @@ class AuditReport:
     @property
     def ok(self) -> bool:
         return not self.of("wrong_now")
+
+    @property
+    def exit_code(self) -> int:
+        """0 ok, 1 something is wrong now, 3 nothing wrong was found but part of the source could not be read."""
+        return 1 if not self.ok else 3 if self.model.unread() else 0
 
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
@@ -177,32 +218,55 @@ def normalize_path(path: str) -> str:
     return path.rstrip("/") or "/"
 
 
-def _files(root: Path, suffixes: Sequence[str], model: AppModel,
-           wanted: Callable[[Path], bool] = lambda path: True) -> List[Path]:
-    """The files of one kind. One that is wanted and cannot be read is written down in the model."""
-    found = []
+def named(lines: List[str], most: int = 10) -> List[str]:
+    """The first of a list, and how many more there are."""
+    return lines[:most] + ([f"and {len(lines) - most} more"] if len(lines) > most else [])
+
+
+def read_source(path: Path) -> Optional[str]:
+    """A file as text, or None when it holds no text this audit can read.
+
+    UTF-8, with or without the mark some Windows programs put in front of it, or UTF-16, which is
+    what `>` writes in Windows PowerShell. Python itself refuses UTF-16, so Python files are not
+    read that way. Raises OSError when the file cannot be opened."""
+    data = path.read_bytes()
+    utf16 = data[:2] in (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE) and path.suffix.lower() != ".py"
+    text = data.decode("utf-16" if utf16 else "utf-8-sig", errors="replace")
+    if text.count("\0") * 10 > len(text):          # UTF-16 without its mark, or no text at all
+        return None
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _files(root: Path, suffixes: Sequence[str], model: AppModel, counts: Callable[[Path], bool] = lambda rel: True,
+           large_counts: Callable[[Path], bool] = lambda path: True) -> Iterator[Tuple[Path, str, str]]:
+    """Path, name and text of each file of one kind.
+
+    A file that belongs to the application (`counts`) and cannot be read is written down in the
+    model. `large_counts` decides about a file that is too large, by looking into it."""
     for path in sorted(root.rglob("*")):
         rel = path.relative_to(root)
-        if any(part in SKIP_DIRS for part in rel.parts[:-1]):
+        # .#app.py is what Emacs leaves while app.py is open in it, ._app.py what macOS leaves on other disks.
+        if any(part in SKIP_DIRS for part in rel.parts[:-1]) or rel.name.startswith((".#", "._")):
             continue
+        name, why, text = rel.as_posix(), "", None
         try:
             if path.is_dir():
                 if rel.name not in SKIP_DIRS and not os.access(path, os.R_OK | os.X_OK):
-                    model.files_skipped[str(rel)] = "a folder that could not be opened"
+                    model.files_skipped[name] = "a folder that could not be opened"
                 continue
             if path.suffix.lower() not in suffixes or not (path.is_file() or path.is_symlink()):
                 continue
-            with path.open("rb") as f:
-                too_large = os.fstat(f.fileno()).st_size > MAX_FILE_BYTES
+            if path.stat().st_size > MAX_FILE_BYTES:
+                why = TOO_LARGE if counts(rel) and large_counts(path) else ""
+            else:
+                text = read_source(path)
+                why = "not text this audit can read" if text is None else ""
         except OSError:
-            if path.suffix.lower() in suffixes:
-                model.files_skipped[str(rel)] = "could not be read"
-            continue
-        if not too_large:
-            found.append(path)
-        elif wanted(path):
-            model.files_skipped[str(rel)] = "larger than 1 MB"
-    return found
+            why = "could not be read" if path.suffix.lower() in suffixes else ""
+        if text is not None:
+            yield path, name, text
+        elif why and counts(rel):
+            model.files_skipped[name] = why
 
 
 def _left_out(rel: Path) -> bool:
@@ -211,15 +275,13 @@ def _left_out(rel: Path) -> bool:
             or any(part in ("tests", "test", "migrations", "alembic") for part in rel.parts))
 
 
-def _js_test(path: Path) -> bool:
-    return bool(re.search(r"\.(test|spec)\.[jt]sx?$", path.name))
+def _js_test(rel: Path) -> bool:
+    return bool(re.search(r"\.(test|spec)\.[jt]sx?$", rel.name))
 
 
-def _read(path: Path) -> str:
-    try:
-        return path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return ""
+def _may_be_a_spec(rel: Path) -> bool:
+    """By its name and place alone. A test may keep a broken spec on purpose."""
+    return rel.name not in NOT_A_SPEC and not any(part in ("tests", "test", "__tests__") for part in rel.parts[:-1])
 
 
 # ── Backend: Python ───────────────────────────────────────────────────────────
@@ -529,50 +591,119 @@ def js_calls(source: str, filename: str) -> List[ApiCall]:
 # ── OpenAPI ───────────────────────────────────────────────────────────────────
 
 
+_SPEC_KEY = r"(?:openapi|swagger)[\"']?\s*:\s*[\"']?[23]\b"      # the key with a version: swagger: "2.0"
+
+
 def _is_spec(text: str) -> bool:
-    return bool(re.search(r"^\s*[\"']?(openapi|swagger)[\"']?\s*:", text, re.MULTILINE))
+    """True for a text that says it is an OpenAPI or Swagger document.
+
+    In JSON the key may stand anywhere, and parsing tells whether it is the document's own. In
+    YAML it stands at the start of a line: `swagger: enabled` inside a Kubernetes file is a label."""
+    if text.lstrip().startswith("{"):
+        return bool(re.search(_SPEC_KEY, text))
+    return bool(re.search("^[\"']?" + _SPEC_KEY, text, re.MULTILINE))
 
 
-def _starts_like_a_spec(path: Path) -> bool:
-    """For a file that is too large to read: most large JSON files are data, not a spec."""
-    with path.open("rb") as f:
-        return _is_spec(f.read(100_000).decode("utf-8", errors="replace"))
+def _is_large_spec(path: Path) -> bool:
+    """For a file that is too large to read: most large JSON and YAML files are data, not a spec."""
+    with path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        if data.find(b"openapi") < 0 and data.find(b"swagger") < 0:
+            return False
+        if not data[:200].lstrip(codecs.BOM_UTF8 + b" \t\r\n").startswith(b"{"):
+            return bool(re.search(("^[\"']?" + _SPEC_KEY).encode(), data, re.MULTILINE))
+        if not re.search(_SPEC_KEY.encode(), data):
+            return False
+        try:
+            document = json.loads(data[:].decode("utf-8-sig", errors="replace"))
+        except (ValueError, RecursionError):
+            return True
+    return isinstance(document, dict) and ("openapi" in document or "swagger" in document)
 
 
-def spec_operations(path: Path, root: Path) -> Optional[List[Route]]:
-    """The operations in an API spec, [] for a file that is no spec, None for a spec that is broken."""
-    text = _read(path)
-    if not _is_spec(text):
-        return []
+def _documents(text: str, name: str) -> List[object]:
+    """What a JSON or YAML file holds. A YAML file may hold several documents. Raises when it is broken."""
     try:
-        if path.suffix.lower() == ".json":
-            spec = json.loads(text)
-        else:
-            import yaml
+        return [json.loads(text)]
+    except ValueError:
+        if name.lower().endswith(".json"):
+            raise
+    import yaml
 
-            spec = yaml.safe_load(text)
-    except Exception:  # noqa: BLE001 - an unreadable spec is reported as not examined
-        return None
-    if not isinstance(spec, dict) or not isinstance(spec.get("paths"), dict):
-        return []
-    base = ""
-    servers = spec.get("servers")
-    if isinstance(servers, list) and servers and isinstance(servers[0], dict):
-        base = re.sub(r"^https?://[^/]+", "", str(servers[0].get("url", ""))).rstrip("/")
-    base = base or str(spec.get("basePath", "")).rstrip("/")
-    operations = []
-    rel = str(path.relative_to(root))
-    for route_path, item in spec["paths"].items():
-        if not isinstance(item, dict):
+    return list(yaml.safe_load_all(text))
+
+
+def _path_item(item: object, spec: dict, folder: Path, root: Path) -> Optional[dict]:
+    """What a spec says about one path, or None when that cannot be read.
+
+    A long spec is often split up: {"$ref": "paths/orders.yaml"} stands for what that file holds.
+    A file outside the application or on another server is not opened."""
+    for _ in range(5):
+        if not isinstance(item, dict) or not isinstance(item.get("$ref"), str):
+            break
+        file, _, place = item["$ref"].partition("#")
+        item = spec
+        if file:
+            target = (folder / unquote(file)).resolve()
+            if "://" in file or root not in target.parents:
+                return None
+            try:
+                item = _documents(read_source(target) or "", target.name)[0]
+            except Exception:  # noqa: BLE001 - missing, broken or empty: this path cannot be read
+                return None
+            folder, spec = target.parent, item if isinstance(item, dict) else {}
+        for part in place.strip("/").split("/") if place.strip("/") else []:
+            part = unquote(part).replace("~1", "/").replace("~0", "~")
+            item = item.get(part) if isinstance(item, dict) else None
+    return item if isinstance(item, dict) and "$ref" not in item else None
+
+
+def spec_operations(path: Path, root: Path, text: str) -> Tuple[List[Route], str]:
+    """The operations in an API spec, and what could not be read of it.
+
+    The second part is "" for a spec that was read whole and for a file that is no spec."""
+    if not _is_spec(text):
+        return [], ""
+    try:
+        documents = _documents(text, path.name)
+    except Exception:  # noqa: BLE001 - a YAML reader can fail in many ways; each means it was not read
+        return [], "an API spec that could not be parsed"
+    operations: List[Route] = []
+    unread = 0
+    for spec in documents:
+        if not isinstance(spec, dict) or not ("openapi" in spec or "swagger" in spec) or not spec.get("paths"):
             continue
-        for method in HTTP_METHODS:
-            if isinstance(item.get(method), dict):
-                security = item[method].get("security", spec.get("security"))
-                evidence = ["security in the spec"] if security else []
-                operations.append(Route(method.upper(), base + str(route_path), rel, 0,
-                                        str(item[method].get("operationId", "")), evidence,
-                                        shape=shapes.operation_shape(item[method], item, spec)))
-    return operations
+        if not isinstance(spec["paths"], dict):
+            unread += 1
+            continue
+        base = ""
+        servers = spec.get("servers")
+        if isinstance(servers, list) and servers and isinstance(servers[0], dict):
+            base = re.sub(r"^https?://[^/]+", "", str(servers[0].get("url", ""))).rstrip("/")
+        base = base or str(spec.get("basePath") or "").rstrip("/")
+        for route_path, written in spec["paths"].items():
+            if str(route_path).startswith("x-"):          # an extension, not a path
+                continue
+            item = _path_item(written, spec, path.parent, root)
+            if item is None:
+                unread += 1
+                continue
+            for method in HTTP_METHODS:
+                if method not in item:
+                    continue
+                operation = item[method]
+                if not isinstance(operation, dict):
+                    unread += 1
+                    continue
+                shape = None
+                try:
+                    shape = shapes.operation_shape(operation, item, spec)
+                except (TypeError, AttributeError, KeyError, ValueError, RecursionError):
+                    unread += 1                           # still an operation; what it takes and gives is not known
+                security = operation.get("security", spec.get("security"))
+                operations.append(Route(method.upper(), base + str(route_path), path.relative_to(root).as_posix(), 0,
+                                        str(operation.get("operationId", "")),
+                                        ["security in the spec"] if security else [], shape=shape))
+    return operations, f"an API spec of which {unread} part(s) could not be read" if unread else ""
 
 
 # ── Database ──────────────────────────────────────────────────────────────────
@@ -797,16 +928,15 @@ def build_model(root_path: str) -> AppModel:
     model = AppModel(root=str(root))
     trees: List[Tuple[str, ast.AST]] = []
     sources: List[Tuple[str, str]] = []
-    for path in _files(root, (".py",), model, lambda p: not _left_out(p.relative_to(root))):
-        source, rel = _read(path), str(path.relative_to(root))
+    for path, rel, source in _files(root, (".py",), model, lambda r: not _left_out(r)):
         if _left_out(path.relative_to(root)):
             continue
         try:
             tree = parse_python(source)
-        except (SyntaxError, ValueError):       # ValueError: a null byte, before Python 3.12
+        except (SyntaxError, ValueError, RecursionError, MemoryError):   # ValueError: a null byte, before 3.12
             model.files_skipped[rel] = "could not be parsed as Python"
             continue
-        model.files_read += 1
+        model.names_read.append(rel)
         trees.append((rel, tree))
         sources.append((rel, source))
     aliases = annotated_aliases(trees)
@@ -824,16 +954,15 @@ def build_model(root_path: str) -> AppModel:
     _attach_handler_data(model, trees)
     types: Dict[str, Tuple[Dict[str, bool], bool]] = {}
     js_sources: List[Tuple[str, str]] = []
-    for path in _files(root, (".js", ".jsx", ".ts", ".tsx", ".mjs", ".vue", ".svelte"), model,
-                       lambda p: not _js_test(p)):
-        source, rel = _read(path), str(path.relative_to(root))
+    for path, rel, source in _files(root, (".js", ".jsx", ".ts", ".tsx", ".mjs", ".vue", ".svelte"), model,
+                                    lambda r: not _js_test(r)):
         if path.suffix.lower() in (".ts", ".tsx", ".vue", ".svelte"):
             for name, value in shapes.ts_types(source).items():
                 # Two different types of one name: the body cannot be told, so neither is used.
                 types[name] = value if name not in types or types[name] == value else ({}, True)
-        if _js_test(path):
+        if _js_test(path.relative_to(root)):
             continue
-        model.files_read += 1
+        model.names_read.append(rel)
         model.routes += js_routes(source, rel)
         model.calls += js_calls(source, rel)
         js_sources.append((rel, source))
@@ -846,9 +975,8 @@ def build_model(root_path: str) -> AppModel:
             if route.handler_source:
                 route.data = js_data_access.handler_data(route.handler_source, route.file, route.line, js_index)
     sql_sources = []
-    for path in _files(root, (".sql",), model):
-        model.files_read += 1
-        source, rel = _read(path), str(path.relative_to(root))
+    for _, rel, source in _files(root, (".sql",), model):
+        model.names_read.append(rel)
         # A table dropped by this file is gone, unless the file creates it again further down
         # (the usual "DROP TABLE IF EXISTS x; CREATE TABLE x" at the top of a schema).
         created_here = sql_tables(source, rel)
@@ -860,13 +988,13 @@ def build_model(root_path: str) -> AppModel:
         model.tables += created_here
     for source in sql_sources:      # a later migration may add a key to a table from an earlier one
         apply_sql_alterations(model.tables, source)
-    for path in _files(root, (".yaml", ".yml", ".json"), model, _starts_like_a_spec):
-        operations = spec_operations(path, root)
-        if operations is None:
-            model.files_skipped[str(path.relative_to(root))] = "an API spec that could not be parsed"
+    for path, rel, source in _files(root, (".yaml", ".yml", ".json"), model, _may_be_a_spec, _is_large_spec):
+        operations, problem = spec_operations(path, root, source)
+        if problem and _may_be_a_spec(path.relative_to(root)):
+            model.files_skipped[rel] = problem
         if operations:
-            model.files_read += 1
-            model.spec_files.append(str(path.relative_to(root)))
+            model.names_read.append(rel)
+            model.spec_files.append(rel)
             model.spec_operations += operations
     classes = {t.model_class: t.name for t in model.tables if t.model_class}
     for alias, cls in alias_types(trees).items():      # a variable typed CurrentUser holds a User
@@ -882,6 +1010,9 @@ def build_model(root_path: str) -> AppModel:
                 access.table = classes.get(access.table) or by_lower.get(access.table.lower(), "")
         # A capitalised name passed to the ORM that is not a known model is not data access.
         route.data.accesses = [a for a in route.data.accesses if a.table]
+    # Each place counts once, however many handlers run through it.
+    model.unreadable = {"requests": len({(c.file, c.line, c.raw) for c in model.calls if not c.path}),
+                        "statements": len({place for r in model.routes if r.data for place in r.data.unreadable})}
     return model
 
 
@@ -979,7 +1110,7 @@ def _audit_data_access(model: AppModel, add) -> None:
         key = (title, access.file, access.line)
         if key not in reported:
             reported.add(key)
-            add(group, title, detail, f"{access.file}:{access.line}")
+            add(group, title, detail, f"{access.file}:{access.line}", relies_on="statements")
 
     for route in followed:
         name = f"{route.method} {route.path}"
@@ -1017,7 +1148,7 @@ def _audit_data_access(model: AppModel, add) -> None:
                 if access.kind == "write" and not LOG_LIKE.search(access.table):
                     add("likely", f"{name} changes `{access.table}`",
                         "A GET request is expected to read only. Browsers, crawlers and caches repeat GET "
-                        "requests freely.", f"{access.file}:{access.line}")
+                        "requests freely.", f"{access.file}:{access.line}", relies_on="statements")
                     break
 
         # A row fetched by its id, with no sign that the caller owns it.
@@ -1030,7 +1161,7 @@ def _audit_data_access(model: AppModel, add) -> None:
                 f"`{table.name}` has an owner column (`{owner}`), and nothing this handler runs "
                 "compares it or filters on it. A signed-in user may be able to reach another user's "
                 "row by changing the id.", f"{access.file}:{access.line}",
-                check="owner_only", method=route.method, path=route.path)
+                check="owner_only", method=route.method, path=route.path, relies_on="statements")
 
     if followed and touched and model.tables:
         for table in model.tables:
@@ -1061,7 +1192,7 @@ def _audit_shapes(model: AppModel, add) -> None:
         for f in shapes.compare_frontend_to_backend(f"{route.method} {route.path}", call.shape, route.shape, _where(call)):
             if (f.title, f.where) not in seen:
                 seen.add((f.title, f.where))
-                add(f.group, f.title, f.detail, f.where)
+                add(f.group, f.title, f.detail, f.where, relies_on="requests")
 
 
 def _names_a_table(column: str, tables: List[Table]) -> bool:
@@ -1080,9 +1211,10 @@ def audit(model: AppModel, requirements: Optional[list] = None, links: Optional[
     """Compare the layers. With requirements (from traceability.extract_requirements), also
     check what each requirement says against the code it is linked to."""
     report = AuditReport(model=model)
-    report.requirements = None
-    def add(group, title, detail, where, check="", method="", path="", requirement=""):
-        report.findings.append(Finding(group, title, detail, where, check, method, path, requirement))
+    report.inputs = [name for name, given in (("requirements", requirements), ("links", links), ("permissions", policy))
+                     if given is not None]
+    def add(group, title, detail, where, check="", method="", path="", relies_on=""):
+        report.findings.append(Finding(group, title, detail, where, check, method, path, relies_on=relies_on))
 
     route_keys = {r.key for r in model.routes}
     spec_keys = {o.key for o in model.spec_operations}
@@ -1106,7 +1238,7 @@ def audit(model: AppModel, requirements: Optional[list] = None, links: Optional[
                 hint = f" The backend defines {', '.join(other)} for that path." if other else ""
                 add("wrong_now", f"The frontend calls {call.method} {_show(call.path)}, which no backend route defines",
                     "A user action that makes this request will fail." + hint, _where(call),
-                    check="exists", method=call.method, path=_show(call.path))
+                    check="exists", method=call.method, path=_show(call.path), relies_on="requests")
 
     # Spec against backend.
     if model.spec_operations and model.routes:
@@ -1208,6 +1340,7 @@ def audit(model: AppModel, requirements: Optional[list] = None, links: Optional[
         report.findings += report.requirements.findings
         report.not_examined = [n for n in report.not_examined if not n.startswith("Requirements:")]
         report.not_examined += report.requirements.not_examined
+        report.asked += report.requirements.asked
     if policy is not None:
         import permissions
 
@@ -1221,6 +1354,7 @@ def audit(model: AppModel, requirements: Optional[list] = None, links: Optional[
         report.findings = [f for f in report.findings if not (
             "without checking who owns the row" in f.title and f.where in own_titles)]
         report.findings += found
+        report.asked += permissions.questions(model, policy)
         report.not_examined.append(
             "Permissions are judged from names on the route and in its handler. Run the generated "
             "permission tests against a test environment for proof.")
@@ -1246,9 +1380,11 @@ def _shaped(routes: List[Route]) -> int:
 
 def render_markdown(report: AuditReport) -> str:
     m = report.model
-    lines = [
-        "# Application audit",
-        "",
+    lines = ["# Application audit", ""]
+    if m.unread():
+        lines += ["**Not fully read, so this is not a pass.** A fault in these would not show:", ""]
+        lines += [f"- {line}" for line in named(m.unread())] + [""]
+    lines += [
         f"Read {m.files_read} source files under `{Path(m.root).name}`.",
         "",
         "| Layer | Found |",

@@ -315,8 +315,9 @@ python cli.py audit path/to/app --baseline baseline.json    # on the pull reques
 With `--baseline` the report shows only what the change did: new findings, fixed findings,
 and a count of what was already there. It exits 1 only when the change adds something that
 is wrong now, so known problems do not block every pull request. A finding that only moved
-to another line is not new. A finding that is gone counts as fixed only if this audit read
-everything the earlier one read. If a file could not be read, or a whole layer was not found,
+to another line is not new. A finding that is gone counts as fixed only if this audit could
+have shown it again: it read everything the earlier one read, and the requirement or rule
+behind the finding is still there. If something that could be read before cannot be read now,
 the report says so and it exits 3: that is not a pass. `docs/audit-on-pull-requests.md` has a
 GitHub Actions example.
 
@@ -348,7 +349,9 @@ python cli.py full-report path/to/app -r requirements.md -p permissions.yaml \
 a table of which checks were run and which were not (with the reason), every finding marked
 with the check it came from, one row per requirement (linked code, what was checked,
 tests), the permissions table, and what was not examined. A check that was not run is
-listed as not run, never as passed. `--html` writes a self-contained page that reads well on
+listed as not run, never as passed. If something you asked for could not be carried out,
+because nothing answered at the address or a source file could not be read, it exits 3 even
+when nothing wrong was found. `--html` writes a self-contained page that reads well on
 a phone and prints cleanly. Try it on the sample:
 
 ```bash
@@ -400,9 +403,10 @@ CPU. That is why every proposal needs a person's confirmation.
 How well this works on code we did not write is recorded honestly in
 `docs/real-code-trial.md`, and checked on every change by `python trials/planted_faults.py`.
 
-It exits 1 when there is a "wrong now" finding. It compares the layers with each other; it
-reads data access but not the rest of the handler logic, and does not know your requirements, so a clean result means the layers
-agree, not that the product is right.
+It exits 1 when there is a "wrong now" finding, and 3 when there is none but a source file
+could not be read, or there was no source it can read. It compares the layers with each other; it reads data access but not the
+rest of the handler logic, and does not know your requirements, so a clean result means the
+layers agree, not that the product is right.
 
 From an OpenAPI spec (auto-detected by `.yaml` extension):
 

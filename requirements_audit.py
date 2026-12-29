@@ -56,6 +56,8 @@ class RequirementsResult:
     findings: List[app_audit.Finding] = field(default_factory=list)
     supersedes: Set[str] = field(default_factory=set)
     not_examined: List[str] = field(default_factory=list)
+    # Every question a requirement asked of the code, whatever the answer: "REQ-2: sign-in: POST /admin/purge"
+    asked: List[str] = field(default_factory=list)
 
 
 def _handler_references(model: app_audit.AppModel) -> Dict[int, List[str]]:
@@ -67,7 +69,7 @@ def _handler_references(model: app_audit.AppModel) -> Dict[int, List[str]]:
             continue
         if route.file not in cache:
             try:
-                cache[route.file] = (Path(model.root) / route.file).read_text(encoding="utf-8", errors="replace").splitlines()
+                cache[route.file] = (app_audit.read_source(Path(model.root) / route.file) or "").splitlines()
             except OSError:
                 cache[route.file] = []
         lines = cache[route.file]
@@ -120,8 +122,14 @@ def check(model: app_audit.AppModel, requirements: list, links: Optional[dict] =
     result = RequirementsResult(total=len(requirements))
     known = {r.id for r in requirements}
     by_handler = _handler_references(model)
-    def add(group, title, detail, where, check="", method="", path="", requirement=""):
-        result.findings.append(app_audit.Finding(group, title, detail, where, check, method, path, requirement))
+    def add(group, title, detail, where, check="", method="", path="", requirement="", asked_by="", relies_on=""):
+        result.findings.append(app_audit.Finding(group, title, detail, where, check, method, path, requirement,
+                                                 asked_by, relies_on))
+
+    def ask(req, what: str, thing: str) -> str:
+        question = f"{req.id}: {what}: {thing}"
+        result.asked.append(question)
+        return question
 
     traced_routes: Set[int] = set()
 
@@ -168,7 +176,8 @@ def check(model: app_audit.AppModel, requirements: list, links: Optional[dict] =
         for name in missing:
             add("wrong_now", f"{req.id} describes {name}, which the backend does not define",
                 f"\u201c{req.text[:140]}\u201d Nothing implements this route.", f"requirements line {req.line}",
-                check="exists", method=name.split(" ", 1)[0], path=name.split(" ", 1)[1], requirement=req.id)
+                check="exists", method=name.split(" ", 1)[0], path=name.split(" ", 1)[1], requirement=req.id,
+                asked_by=ask(req, "route", name))
 
         checked: List[str] = []
         problems: List[str] = []
@@ -178,16 +187,18 @@ def check(model: app_audit.AppModel, requirements: list, links: Optional[dict] =
         if routes and ("sign_in" in wanted or (SIGNED_IN.search(text) and not PUBLIC.search(text))):
             checked.append("sign-in")
             for route in routes:
+                question = ask(req, "sign-in", f"{route.method} {route.path}")
                 if not route.auth_evidence:
                     problems.append("no access check")
                     add("wrong_now", f"{req.id} requires sign-in, but {route.method} {route.path} shows no access check",
                         f"\u201c{text[:140]}\u201d No dependency, decorator or middleware on this route looks like "
-                        "an access check.", app_audit._where(route),
-                        check="refuses_anonymous", method=route.method, path=route.path, requirement=req.id)
+                        "an access check.", app_audit._where(route), check="refuses_anonymous",
+                        method=route.method, path=route.path, requirement=req.id, asked_by=question)
                     result.supersedes.add(f"{route.method} {route.path} changes data and shows no access check")
         if routes and ("ownership" in wanted or OWN.search(text)):
             checked.append("ownership")
             for route in routes:
+                question = ask(req, "own rows only", f"{route.method} {route.path}")
                 gap = app_audit.ownership_gap(route, model.tables)
                 if gap is not None:
                     table, owner, access = gap
@@ -195,19 +206,22 @@ def check(model: app_audit.AppModel, requirements: list, links: Optional[dict] =
                     add("wrong_now", f"{req.id} limits {route.method} {route.path} to the owner, but the code does not check who owns the row",
                         f"\u201c{text[:140]}\u201d `{table.name}` has an owner column (`{owner}`), and nothing this "
                         "handler runs compares it or filters on it.", f"{access.file}:{access.line}",
-                        check="owner_only", method=route.method, path=route.path, requirement=req.id)
+                        check="owner_only", method=route.method, path=route.path, requirement=req.id,
+                        asked_by=question, relies_on="statements")
                     result.supersedes.add(app_audit.ownership_title(route, table, access))
                 elif route.data is None or not route.data.accesses:
                     checked[-1] = "ownership (could not be read)"
         if routes and ("admin_only" in wanted or ADMIN.search(text)):
             checked.append("admin only")
             for route in routes:
+                question = ask(req, "administrators only", f"{route.method} {route.path}")
                 names = " ".join(route.auth_evidence) + " " + " ".join(sorted(route.data.names) if route.data else [])
                 if not re.search(r"admin|staff|superuser|role|permission|scope", names, re.IGNORECASE):
                     problems.append("no role check seen")
                     add("likely", f"{req.id} limits {route.method} {route.path} to administrators, but no role check is visible",
                         f"\u201c{text[:140]}\u201d Nothing on the route or in its handler mentions an admin, role or "
-                        "permission. Any signed-in user may be able to call it.", app_audit._where(route))
+                        "permission. Any signed-in user may be able to call it.", app_audit._where(route),
+                        asked_by=question)
         named = {c[len("unique:"):].lower() for c in wanted if c.startswith("unique:")}
         if (UNIQUE.search(text) or named) and model.tables:
             for table in model.tables:
@@ -218,12 +232,13 @@ def check(model: app_audit.AppModel, requirements: list, links: Optional[dict] =
                     if f"{table.name}.{column.name}".lower() in named or (by_wording and (
                             _mentions(text, column.name) or _mentions(text, column.name.replace("_", " ")))):
                         checked.append("unique")
+                        question = ask(req, "unique", f"{table.name}.{column.name}")
                         columns.append(f"{table.name}.{column.name}")
                         if not column.unique:
                             problems.append("not enforced")
                             add("wrong_now", f"{req.id} says {table.name}.{column.name} is unique, but the database does not enforce it",
                                 f"\u201c{text[:140]}\u201d The column has no UNIQUE constraint, so duplicates will be "
-                                "accepted.", app_audit._where(table))
+                                "accepted.", app_audit._where(table), asked_by=question)
 
         linked = [f"{r.method} {r.path}" for r in routes] + [f"{m} (missing)" for m in missing] + columns
         row.linked_to = ", ".join(linked)

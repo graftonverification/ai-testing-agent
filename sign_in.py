@@ -73,6 +73,8 @@ class SignedIn:
             prefixes = ["ROLE_" + re.sub(r"\W+", "_", c.role).upper()]
             if c.role.lower() == "user":
                 prefixes.append("FINDINGS_USER")
+            if prefixes[0] == "ROLE_OTHER_USER":       # who owns the row in FINDINGS_OTHER_ID
+                prefixes.append("FINDINGS_OTHER")
             for prefix in prefixes:
                 if c.token:
                     env[prefix + "_TOKEN"] = c.token

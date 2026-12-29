@@ -132,29 +132,37 @@ def from_spec(spec: dict) -> Dict[str, dict]:
         if not isinstance(item, dict):
             continue
         for method, operation in item.items():
-            if method.lower() not in ("post", "put", "patch", "delete") or not isinstance(operation, dict):
+            if str(method).lower() not in ("post", "put", "patch", "delete") or not isinstance(operation, dict):
                 continue
-            body = None
-            content = (operation.get("requestBody") or {}).get("content") if isinstance(
-                operation.get("requestBody"), dict) else None
-            if isinstance(content, dict):
-                for kinds, how in ((JSON_TYPES, "json"), (FORM_TYPES, "data")):
-                    schema = next((content[k].get("schema") for k in kinds
-                                   if isinstance(content.get(k), dict)), None)
-                    if schema is not None:
-                        value = example(schema, spec)
-                        if isinstance(value, (dict, list)):
-                            body = {how: value}
-                        break
-            else:   # Swagger 2: a parameter with `in: body`
-                for parameter in operation.get("parameters") or []:
-                    if isinstance(parameter, dict) and parameter.get("in") == "body":
-                        value = example(parameter.get("schema") or {}, spec)
-                        if isinstance(value, (dict, list)):
-                            body = {"json": value}
+            try:
+                body = _body_of(operation, spec)
+            except (AttributeError, KeyError, TypeError, ValueError):
+                continue                  # a mistake in the spec: this operation is tested without a body
             if body is not None:
-                out[f"{method.upper()} {base}{path}"] = body
+                # As plain JSON: YAML turns 2026-01-01 into a date, which a test file cannot spell.
+                out[f"{method.upper()} {base}{path}"] = json.loads(json.dumps(body, default=str))
     return out
+
+
+def _body_of(operation: dict, spec: dict) -> Optional[dict]:
+    """{"json": value} or {"data": value} for an operation that takes a body, else None."""
+    content = (operation.get("requestBody") or {}).get("content") if isinstance(
+        operation.get("requestBody"), dict) else None
+    if isinstance(content, dict):
+        for kinds, how in ((JSON_TYPES, "json"), (FORM_TYPES, "data")):
+            schema = next((content[k].get("schema") for k in kinds
+                           if isinstance(content.get(k), dict)), None)
+            if schema is not None:
+                value = example(schema, spec)
+                return {how: value} if isinstance(value, (dict, list)) else None
+        return None
+    body = None      # Swagger 2: a parameter with `in: body`
+    for parameter in operation.get("parameters") or []:
+        if isinstance(parameter, dict) and parameter.get("in") == "body":
+            value = example(parameter.get("schema") or {}, spec)
+            if isinstance(value, (dict, list)):
+                body = {"json": value}
+    return body
 
 
 def _blank(path: str) -> str:

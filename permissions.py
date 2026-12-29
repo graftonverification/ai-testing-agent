@@ -139,10 +139,32 @@ def shown(route: app_audit.Route, roles: List[str]) -> Shown:
     return Shown(bool(route.auth_evidence), bool(_ROLE_WORDS.search(text)) or bool(named), named, on_route)
 
 
+def _question(what: str, route) -> str:
+    return f"permissions table: {what}: {route.method} {route.path}"
+
+
+def questions(model: app_audit.AppModel, policy: Policy) -> List[str]:
+    """Whom the table refuses on each route the backend defines, whether the code refuses them or not.
+
+    A comparison with an earlier audit needs this: when a rule is taken out or loosened, its
+    finding goes, and nothing in the application has been repaired."""
+    out: List[str] = []
+    for rule in policy.rules:
+        for route in model.routes:
+            if not app_audit._match(rule.key, {route.key}):
+                continue
+            if ANONYMOUS not in rule.allow:
+                out.append(_question("refuse " + ", ".join(r for r in policy.roles if r not in rule.allow), route))
+            if rule.own:
+                out.append(_question("own rows only", route))
+    return out
+
+
 def compare(model: app_audit.AppModel, policy: Policy) -> List[app_audit.Finding]:
     out: List[app_audit.Finding] = []
-    def add(group, title, detail, where, check="", method="", path=""):
-        out.append(app_audit.Finding(group, title, detail, where, check, method, path))
+    def add(group, title, detail, where, check="", method="", path="", asked_by="", relies_on=""):
+        out.append(app_audit.Finding(group, title, detail, where, check, method, path, asked_by=asked_by,
+                                     relies_on=relies_on))
 
     for problem in policy.problems:
         add("wrong_now", "The permissions file has a mistake", problem, "permissions file")
@@ -162,8 +184,8 @@ def compare(model: app_audit.AppModel, policy: Policy) -> List[app_audit.Finding
             if ANONYMOUS not in rule.allow and not seen.signed_in:
                 add("wrong_now", f"{name} must refuse a caller who is not signed in, but the code shows no access check",
                     f"Allowed: {', '.join(rule.allow) or 'nobody'}. No dependency, decorator or middleware on "
-                    "this route looks like an access check.", where,
-                    check="refuses_anonymous", method=route.method, path=route.path)
+                    "this route looks like an access check.", where, check="refuses_anonymous",
+                    method=route.method, path=route.path, asked_by=_question("refuse anonymous", route))
                 continue
             if ANONYMOUS in rule.allow and seen.signed_in:
                 add("likely", f"{name} is meant to be open to everyone, but the code asks for sign-in",
@@ -174,24 +196,27 @@ def compare(model: app_audit.AppModel, policy: Policy) -> List[app_audit.Finding
                     add("likely", f"{name} must refuse {_join(refused)}, but no role check is visible",
                         f"Allowed: {', '.join(rule.allow) or 'nobody'}. The route asks for sign-in "
                         f"({', '.join(route.auth_evidence)}) and nothing on it or in its handler mentions a "
-                        "role or permission, so any signed-in user may get through.", where)
+                        "role or permission, so any signed-in user may get through.", where,
+                        asked_by=_question("refuse " + ", ".join(refused), route))
                 else:
                     # Only a role the route itself requires. A role the handler mentions may be
                     # mentioned in order to refuse it.
                     wrongly = [r for r in seen.on_route if r in refused]
                     if wrongly:
                         add("likely", f"{name} must refuse {_join(wrongly)}, but the route requires that role",
-                            f"Allowed: {', '.join(rule.allow) or 'nobody'}. Seen: {', '.join(route.auth_evidence)}.", where)
+                            f"Allowed: {', '.join(rule.allow) or 'nobody'}. Seen: {', '.join(route.auth_evidence)}.", where,
+                            asked_by=_question("refuse " + ", ".join(wrongly), route))
             if rule.own:
                 gap = app_audit.ownership_gap(route, model.tables)
                 if gap is not None:
                     table, owner, access = gap
                     add("wrong_now", f"{name} is limited to the owner's rows, but the code does not check who owns the row",
                         f"`{table.name}` has an owner column (`{owner}`), and nothing this handler runs compares it or filters on it.",
-                        f"{access.file}:{access.line}", check="owner_only", method=route.method, path=route.path)
+                        f"{access.file}:{access.line}", check="owner_only", method=route.method, path=route.path,
+                        asked_by=_question("own rows only", route), relies_on="statements")
                 elif route.data is None or not route.data.accesses:
                     add("unclear", f"{name} is limited to the owner's rows, and the handler's data access could not be read",
-                        "The ownership check could not be looked for.", where)
+                        "The ownership check could not be looked for.", where, asked_by=_question("own rows only", route))
     missing = [r for i, r in enumerate(model.routes) if i not in ruled
                and not app_audit.OPERATIONAL.match(app_audit.normalize_path(r.path))]
     if missing and policy.rules:
@@ -279,7 +304,11 @@ def cell_tests(policy: Policy) -> Dict[str, Tuple[str, str, str, bool]]:
         for role in policy.roles:
             verb = "may" if role in rule.allow else "may_not"
             slug = re.sub(r"_+", "_", re.sub(r"\W+", "_", f"{role}_{verb}_{rule.method}_{rule.path}".lower())).strip("_")
-            cells[f"test_{slug}"] = (role, rule.method, rule.path, role in rule.allow)
+            name, number = f"test_{slug}", 1
+            while name in cells:         # /a-b and /a_b, or the roles "read only" and "read-only"
+                number += 1
+                name = f"test_{slug}_{number}"
+            cells[name] = (role, rule.method, rule.path, role in rule.allow)
     return cells
 
 
@@ -367,33 +396,35 @@ def tests(policy: Policy, bodies=None) -> str:
         "        response.close()",
         "    except requests.exceptions.RequestException as exc:",
         "        # No answer is not evidence either way.",
-        '        pytest.skip("could not reach " + BASE + ": " + type(exc).__name__)',
+        '        pytest.skip(NO_ANSWER + BASE + ": " + type(exc).__name__)',
         f'    if role != "{ANONYMOUS}" and response.status_code == 401:',
         '        pytest.skip("the sign-in for role " + role + " was not accepted (401), so this cell was not tried")',
         "    return response",
         "",
     ]
     for name, (role, method, path, allowed) in cells.items():
+        # Role and path come from the table. repr() keeps any quote in them from breaking the file.
+        call = f"{role!r}, {method!r}, {path!r}"
         lines += ["", f"def {name}():"]
         if allowed and method == "DELETE" and re.search(live_checks.PARAMETER, path) and (method, path) not in own:
             # Delete someone else's row when one was supplied, so the caller's own survives for
             # the cells that still need it. Not where the rule is "own rows only": there the
             # caller's own row is the only one they may delete.
-            lines.append(f'    response = _call("{role}", "{method}", "{path}", others=_others_row("{path}"))')
+            lines.append(f"    response = _call({call}, others=_others_row({path!r}))")
         else:
-            lines.append(f'    response = _call("{role}", "{method}", "{path}")')
+            lines.append(f"    response = _call({call})")
         if allowed:
-            lines.append(f'    assert _answer(response) != "refused", "{role} should be allowed: " + _said(response)')
+            lines.append(f'    assert _answer(response) != "refused", {role + " should be allowed: "!r} + _said(response)')
             lines.append('    _nothing_shown(response, "PERMISSIONS_PATH_ID")')
         else:
             lines.append('    _nothing_shown(response, "PERMISSIONS_PATH_ID")')
-            lines.append(f'    assert _answer(response) == "refused", "{role} should be refused, got " + _said(response)')
+            lines.append(f'    assert _answer(response) == "refused", {role + " should be refused, got "!r} + _said(response)')
             if role != ANONYMOUS and re.search(live_checks.PARAMETER, path):
                 # A route may turn a caller away from their own row and still let them at someone
                 # else's. Found on a real application: "you cannot delete yourself" hid a hole.
-                lines.append(f'    if _others_row("{path}"):')
-                lines.append(f'        again = _call("{role}", "{method}", "{path}", others=True)')
-                lines.append(f'        assert _answer(again) != "through", ("{role} should be refused, but got " + _said(again)')
+                lines.append(f"    if _others_row({path!r}):")
+                lines.append(f"        again = _call({call}, others=True)")
+                lines.append(f'        assert _answer(again) != "through", ({role + " should be refused, but got "!r} + _said(again)')
                 lines.append('                                             + " for a row that belongs to someone else")')
         lines.append("")
     return "\n".join(lines)

@@ -904,10 +904,31 @@ def cmd_chains(args):
     print(f"   Run with: pytest {output_file} -v")
 
 
+def _refuse_empty_options(args):
+    """An empty option is what a variable that is not set leaves behind. Skipped, it would look like a check nobody
+    asked for. Without an API key the run goes on without a model, as it does when none is given."""
+    for name, value in vars(args).items():
+        if name != 'api_key' and (value == "" or (isinstance(value, list) and "" in value)):
+            print(f"❌ --{name.replace('_', '-')} is empty. Give it a value, or leave it out.")
+            sys.exit(2)
+
+
+def _check_tests_option(args):
+    """--validate needs --tests, and every path given there has to exist: a folder that does not holds no failing test."""
+    if args.validate and not args.tests:
+        print("❌ --validate needs --tests.")
+        sys.exit(2)
+    for path in args.tests or []:
+        if not Path(path.split("::")[0]).exists():
+            print(f"❌ Tests not found: {path}")
+            sys.exit(2)
+
+
 def cmd_audit(args):
     """Application audit: do the frontend, backend, API spec and database agree?"""
     import app_audit
 
+    _refuse_empty_options(args)
     if not Path(args.path).is_dir():
         print(f"❌ Not a directory: {args.path}")
         sys.exit(2)
@@ -949,7 +970,7 @@ def cmd_audit(args):
             print(f"❌ Cannot read permissions file: {exc}")
             sys.exit(2)
     report = app_audit.audit(app_audit.build_model(args.path), requirements, links, notes, policy)
-    code, markdown, save = 0 if report.ok else 1, app_audit.render_markdown(report), args.save
+    code, markdown, save = report.exit_code, app_audit.render_markdown(report), args.save
     if args.tests_out:
         import finding_tests
 
@@ -965,7 +986,7 @@ def cmd_audit(args):
             # Compare before saving, so --baseline and --save may name the same file.
             try:
                 change = audit_diff.compare(report, audit_diff.load(Path(args.baseline).read_text(encoding='utf-8')))
-            except (OSError, audit_diff.BaselineError) as exc:
+            except (OSError, ValueError) as exc:          # a BaselineError, or a file that is not UTF-8 text
                 print(f"❌ Cannot use the baseline: {exc}")
                 sys.exit(2)
             code, markdown = 0 if change.ok else 1 if change.new_faults else 3, audit_diff.render_markdown(change)
@@ -989,11 +1010,13 @@ def cmd_full_report(args):
     import app_audit
     import full_report
 
+    _refuse_empty_options(args)
     if not Path(args.path).is_dir():
         print(f"❌ Not a directory: {args.path}")
         sys.exit(2)
+    _check_tests_option(args)
     requirements = policy = links = trace = validation = browser = None
-    notes = []
+    notes, silent = [], ""
     if args.requirements:
         import traceability
 
@@ -1039,6 +1062,7 @@ def cmd_full_report(args):
         print("Running the tests twice to see whether each can fail...", flush=True)
         validation = validation_module.validate_tests(args.tests, timeout=args.timeout)
     if args.url:
+        import agent
         import browser_audit
 
         headers = {}
@@ -1048,16 +1072,19 @@ def cmd_full_report(args):
                 print(f"❌ --header must look like 'Name: value', got: {item[:40]}")
                 sys.exit(2)
             headers[name.strip()] = value.strip()
+        silent = agent._reachable(args.url)
+        silent = f"nothing answered at {args.url} ({silent})" if silent else ""
         try:
-            print(f"Opening {args.url} in a browser...", flush=True)
-            browser = browser_audit.report(
-                browser_audit.browse(args.url, max_pages=args.max_pages, click=args.click, headers=headers), model)
+            if not silent:           # in the browser an address without an answer would look like a broken page
+                print(f"Opening {args.url} in a browser...", flush=True)
+                browser = browser_audit.report(
+                    browser_audit.browse(args.url, max_pages=args.max_pages, click=args.click, headers=headers), model)
         except browser_audit.BrowserUnavailable as exc:
             print(f"❌ {exc}")
             sys.exit(2)
     report = full_report.build(args.path, audit_report, browser, trace, validation,
                                requirements_given=requirements is not None, tests_given=bool(args.tests),
-                               url=args.url or "")
+                               url=args.url or "", browser_problem=silent)
     markdown = full_report.render_markdown(report)
     if args.html:
         Path(args.html).write_text(full_report.to_html(markdown, f"Application audit report: {report.app_name}"),
@@ -1076,9 +1103,11 @@ def cmd_agent(args):
     import agent
     import model_backend
 
+    _refuse_empty_options(args)
     if not Path(args.path).is_dir():
         print(f"❌ Not a directory: {args.path}")
         sys.exit(2)
+    _check_tests_option(args)
     cfg = agent.Config(path=args.path, url=args.url or "", authorization=args.authorization or "", spec=args.spec or "",
                        memory=args.memory or "",
                        allow_writes=args.allow_writes, browse=not args.no_browser, validate=args.validate)
@@ -1168,6 +1197,7 @@ def cmd_automate(args):
     import app_audit
     import automation
 
+    _refuse_empty_options(args)
     if not Path(args.path).is_dir():
         print(f"❌ Not a directory: {args.path}")
         sys.exit(2)
@@ -1837,7 +1867,9 @@ Examples:
     # Application audit (roadmap stage 4, first version)
     audit_parser = subparsers.add_parser(
         'audit',
-        help='Check that the frontend, backend, API spec and database of an application agree'
+        help='Check that the frontend, backend, API spec and database of an application agree',
+        epilog='Exit code: 0 nothing is wrong now; 1 something is; 2 the audit did not start; 3 nothing was found '
+               'wrong, but part of the source could not be read.'
     )
     audit_parser.add_argument('path', help='Root directory of the application source')
     audit_parser.add_argument('--output', '-o', help='Write the Markdown report to this file')
@@ -1846,8 +1878,8 @@ Examples:
     audit_parser.add_argument('--save', metavar='FILE',
                               help='Save the findings as JSON, to compare a later audit with')
     audit_parser.add_argument('--baseline', metavar='FILE',
-                              help='Report only what changed since a saved audit; exit 1 for a new fault, '
-                                   '3 if something could not be examined this time')
+                              help='Report only what changed since a saved audit; exit 1 for a new fault, 3 if '
+                                   'something that was examined then could not be examined this time')
     audit_parser.add_argument('--permissions', '-p',
                               help='Permissions table (roles against routes); also check the code against it')
     audit_parser.add_argument('--links',

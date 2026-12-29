@@ -21,12 +21,17 @@ calls that "let through".
 """
 
 PARAMETER = r"\{[^}]*\}|<[^>]*>|:[A-Za-z_][A-Za-z0-9_]*"
+SIGN_IN = r"log[-_]?in|sign[-_]?in|sign[-_]?on|sso|authorize"     # in the address of a sign-in page
+# What a skip message says when nothing answered, or when a gateway answered that the application behind it does not.
+DOWN = r"could not reach |the server failed with 50[234]\b"
+ABSENT = "the route or the row was not found"           # what one says when the server answered "not found"
 
 HELPERS = r'''
 PARAMETER = r"\{[^}]*\}|<[^>]*>|:[A-Za-z_][A-Za-z0-9_]*"
 PATH_IDS = dict(pair.split("=", 1) for pair in os.environ.get("PATH_IDS", "").split(",") if "=" in pair)
 OTHER_IDS = dict(pair.split("=", 1) for pair in os.environ.get("OTHER_PATH_IDS", "").split(",") if "=" in pair)
 SIGN_IN = re.compile(os.environ.get("SIGN_IN_PATH") or r"log[-_]?in|sign[-_]?in|sign[-_]?on|sso|authorize", re.I)
+NO_ANSWER = "could not reach "
 
 
 def _answer(response):
