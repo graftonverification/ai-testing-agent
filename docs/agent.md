@@ -190,7 +190,7 @@ looked for it in a way that would have found it again:
 | How the fault was seen | What settles it |
 |---|---|
 | A request showed it | The same request was made again and answered as it should be, whatever the source shows by now. Or the route is gone, from the source and from the running system. Or it was a missing route, and nothing asks for it any more |
-| Only the source showed it | Everything the earlier run could read was read, the change did not just hide it (the same SQL or address, now kept in a constant), and the requirement or rule behind it is still there |
+| Only the source showed it | Everything the earlier run could read was read, the change did not perhaps only hide it (the same SQL or address, now kept in a constant; [all cases](audit-on-pull-requests.md#github-actions-example)), and the requirement or rule behind it is still there |
 | The browser showed it | Its page was opened again, for the same kind of visitor, and it worked. Or the page is gone |
 | One of your tests failed | That test passed |
 | A permission cell or a journey | It was tried again, and it held |

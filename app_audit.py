@@ -5,7 +5,7 @@ Stage 4 of docs/ROADMAP.md, first version. No AI involved. Given a repository it
 model from four kinds of source:
 
 - backend routes      FastAPI and Flask (Python), Express (JavaScript / TypeScript)
-- frontend API calls  fetch(...) and axios in JavaScript / TypeScript
+- frontend API calls  fetch(...), axios and what is made of it in JavaScript / TypeScript
 - the OpenAPI spec    openapi / swagger files (YAML or JSON)
 - the database        CREATE TABLE in .sql files, SQLAlchemy models in Python
 
@@ -130,14 +130,14 @@ class AppModel:
     tables: List[Table] = field(default_factory=list)
     names_read: List[str] = field(default_factory=list)          # every file that was read
     files_skipped: Dict[str, str] = field(default_factory=dict)  # path → why it could not be read
-    # Kind → in how many places the source does not show what is asked: "requests" (the frontend builds the
-    # address when it runs), "statements" (the database is asked something kept elsewhere) and "routes" (the
-    # address a route answers is not written where the route is declared).
-    unreadable: Dict[str, int] = field(default_factory=dict)
+    # Kind → the places (files) where the source does not show what is asked: "requests" (the frontend builds
+    # the address when it runs), "statements" (the database is asked something kept elsewhere) and "routes"
+    # (the address a route answers is not written where the route is declared).
+    unreadable: Dict[str, List[str]] = field(default_factory=dict)
     # What is written in the source while this audit does not see what becomes of it: SQL statements, by
-    # data_access.mark → the files, and addresses, by their last fixed part → [(all parts, file)].
-    loose_statements: Dict[str, List[str]] = field(default_factory=dict, repr=False)
-    loose_addresses: Dict[str, List[Tuple[Tuple[str, ...], str]]] = field(default_factory=dict, repr=False)
+    # data_access.mark → (the text, the files), and addresses, by their last fixed part → [(the text, the file)].
+    loose_statements: Dict[str, Tuple[str, List[str]]] = field(default_factory=dict, repr=False)
+    loose_addresses: Dict[str, List[Tuple[str, str]]] = field(default_factory=dict, repr=False)
 
     @property
     def files_read(self) -> int:
@@ -148,35 +148,6 @@ class AppModel:
         return {"backend routes": len(self.routes), "frontend API calls": len([c for c in self.calls if c.path]),
                 "API spec operations": len(self.spec_operations), "database tables": len(self.tables),
                 "routes with readable data access": len([r for r in self.routes if r.data and r.data.accesses])}
-
-    def out_of_sight(self, name: str) -> List[str]:
-        """The places (files) where this audit does not see something a finding was about, though it is there.
-
-        `name` is one of Finding.relies_on:
-
-            sql 4a0c...                a statement that is written there, and that no route was seen to run
-            route GET /api/orders      an address that is written there, while no route was seen to answer it
-            call GET /api/orders       an address that is written there, and not in a request this audit could read
-            frontend body POST /orders, backend query GET /items, spec response GET /items
-                                       something is sent or given there that the source does not spell out
-
-        More places than before mean that something was hidden, which looks just like something repaired.
-        Of a table ("table orders") nothing is known here: the name only tells where its finding went."""
-        kind, _, what = name.partition(" ")
-        if kind == "sql":
-            return self.loose_statements.get(name, [])
-        if kind in ("route", "call"):
-            method, _, path = what.partition(" ")
-            if kind == "route" and _match((method, normalize_path(path)), {r.key for r in self.routes}):
-                return []
-            address = _parts(path)
-            return [file for parts, file in self.loose_addresses.get(_last_fixed(address), [])
-                    if _may_be_used_for(parts, address)]
-        part, method, path = (what.split(" ", 2) + ["", ""])[:3]
-        key = (method, normalize_path(path))
-        found = {"frontend": [c for c in self.calls if c.path], "backend": self.routes, "spec": self.spec_operations}
-        return [item.file for item in found.get(kind, [])
-                if (item.shape is None or part in item.shape.hidden) and _match(item.key, {key})]
 
     @staticmethod
     def matters(name: str, why: str) -> bool:
@@ -211,9 +182,8 @@ class Finding:
     # The question of a requirement or of the permissions table that this finding answers, one of
     # AuditReport.asked. Take the question away and the finding goes too, while the fault stays.
     asked_by: str = ""
-    # What had to be readable to see this: kinds of AppModel.unreadable, and the statement, route or
-    # request itself, by the names AppModel.out_of_sight knows. When the source hides more of them than
-    # before, a finding that is gone may only be hidden.
+    # What this was seen by: the route, request, statement or table it is about, by the names that
+    # audit_diff.sights knows. They tell a finding that is gone from one that moved or is only hidden.
     relies_on: List[str] = field(default_factory=list)
 
 
@@ -272,20 +242,38 @@ def _last_fixed(parts: Sequence[str]) -> str:
     return next((part for part in reversed(parts) if part != "{}"), "")
 
 
-def _may_be_used_for(parts: Tuple[str, ...], address: Tuple[str, ...]) -> bool:
-    """Whether an address could be made from this text: "/api/orders" or "/orders/", but not "/api", for /api/orders/{}."""
-    without_prefix = _parts(_PREFIX.sub("", "/" + "/".join(parts)))
-    last = max(i for i, part in enumerate(address) if part != "{}")
-    return any(address[start:start + len(text)] == text for text in (parts, without_prefix)
-               for start in range(max(0, last + 1 - len(text)), last + 1))
+def _bare(parts: Tuple[str, ...]) -> Tuple[str, ...]:
+    """The parts of an address without /api or /api/v1 in front."""
+    return _parts(_PREFIX.sub("", "/" + "/".join(parts)))
+
+
+def written_for(model: AppModel, path: str) -> Tuple[List[str], List[str]]:
+    """Where something is written that this address could be made of, while nobody can see what it is used for: the
+    files with the address itself, "/api/orders/" or "/orders/" for /api/orders/{id}, and those with its last words
+    only, such as "orders". Those may be anything."""
+    address, whole, words = _parts(path), [], []
+    last = max((i for i, part in enumerate(address) if part != "{}"), default=-1)
+    begins = {0, len(address) - len(_bare(address))} | {i + 1 for i, part in enumerate(address) if part == "{}"}
+    for text, file in model.loose_addresses.get(_last_fixed(address), []):
+        ends = last + 1 == len(address) or text.split("?", 1)[0].endswith("/")
+        found = [(start in begins and (ends or start + len(parts) > last + 1)) for parts in {_parts(text), _bare(_parts(text))}
+                 for start in range(max(0, last + 1 - len(parts)), last + 1) if address[start:start + len(parts)] == parts]
+        if found:
+            (whole if "/" in text and any(found) else words).append(file)
+    return whole, words
 
 
 def _note_addresses(model: AppModel, file: str, texts: Iterable[str], seen: Iterable[str] = ()) -> None:
     """Write down which addresses stand in a file, without those that were seen in a request or a route."""
-    written = Counter(_parts(text) for text in texts if 0 < len(text) <= 200 and not re.search(r"\s", text))
-    for parts in (written - Counter(_parts(text) for text in seen)).elements():
-        if _last_fixed(parts):
-            model.loose_addresses.setdefault(_last_fixed(parts), []).append((parts, file))
+    used = Counter(_parts(text) for text in seen)
+    for text in texts:
+        if not 0 < len(text) <= 200 or re.search(r"\s", text):
+            continue
+        parts = _parts(text)
+        if used[parts]:
+            used[parts] -= 1
+        elif _last_fixed(parts):
+            model.loose_addresses.setdefault(_last_fixed(parts), []).append((text, file))
 
 
 def named(lines: List[str], most: int = 10) -> List[str]:
@@ -391,13 +379,13 @@ def _const(node: Optional[ast.AST]) -> Optional[str]:
 
 
 def _name(node: ast.AST) -> str:
-    if isinstance(node, ast.Name):
-        return node.id
-    if isinstance(node, ast.Attribute):
-        return f"{_name(node.value)}.{node.attr}"
-    if isinstance(node, ast.Call):
-        return _name(node.func)
-    return ""
+    """db.session.get for db.session.get(Order, 1): what is asked, without what it is given."""
+    parts: List[str] = []
+    while isinstance(node, (ast.Attribute, ast.Call)):
+        if isinstance(node, ast.Attribute):
+            parts.append(node.attr)
+        node = node.value if isinstance(node, ast.Attribute) else node.func
+    return ".".join([node.id if isinstance(node, ast.Name) else "", *reversed(parts)])
 
 
 def _depends_names(func: ast.AST) -> List[str]:
@@ -601,16 +589,23 @@ def apply_router_prefixes(routes: List[Route], trees) -> None:
 _EXPRESS = re.compile(
     r"\b(\w+)\.(get|post|put|patch|delete)\(\s*(['\"`])(/[^'\"`]*)\3\s*,([^\n]*)", re.IGNORECASE
 )
-_FETCH = re.compile(r"\bfetch\(\s*(['\"`])((?:\\.|(?!\1).)*)\1\s*(?:,\s*\{([^}]*)\})?", re.DOTALL)
-_AXIOS = re.compile(r"\baxios\.(get|post|put|patch|delete)\(\s*(['\"`])((?:\\.|(?!\2).)*)\2", re.IGNORECASE)
-_CLIENT_CALL = re.compile(r"\.(get|post|put|patch|delete)\s*(?:<[^;(){}]*>)?\s*\(\s*\{", re.IGNORECASE)
+_METHODS = "get|post|put|patch|delete"
+_TYPED = r"\s*(?:<[^;()'\"`]{0,200}>)?\s*"                # axios.get<Order[]>(...)
+_QUOTED = r"(?P<quote>['\"`])(?P<url>(?:[^\\]|\\.)*?)(?P=quote)"
+_FETCH = re.compile(r"\bfetch" + _TYPED + r"\(\s*" + _QUOTED, re.DOTALL)
+_CLIENT_CALL = re.compile(r"\.(" + _METHODS + ")" + _TYPED + r"\(\s*\{", re.IGNORECASE)
 _METHOD_URL = re.compile(
-    r"\bmethod\s*:\s*['\"`](GET|POST|PUT|PATCH|DELETE)['\"`]\s*,\s*url\s*:\s*(['\"`])((?:\\.|(?!\2).)*)\2", re.IGNORECASE)
-_FETCH_DYNAMIC = re.compile(
-    r"\b(?:fetch|axios(?:\.(?:get|post|put|patch|delete|request))?)\(\s*([A-Za-z_$][^,)\n]*)", re.IGNORECASE)
+    r"\bmethod\s*:\s*['\"`](" + _METHODS + r")['\"`]\s*,\s*url\s*:\s*" + _QUOTED, re.IGNORECASE | re.DOTALL)
+_URL_OPTION = re.compile(r"\burl\s*:\s*" + _QUOTED, re.DOTALL)
 # router.post(PATHS.purge, handler), in a file that uses Express
 _EXPRESS_DYNAMIC = re.compile(r"\b(\w+)\.(?:get|post|put|patch|delete)\(\s*[A-Za-z_$][^,()\n]*,")
-_METHOD_OPTION = re.compile(r"method\s*:\s*['\"`](\w+)['\"`]", re.IGNORECASE)
+_METHOD_OPTION = re.compile(r"\bmethod\s*:\s*['\"`](\w+)['\"`]", re.IGNORECASE)
+# What calls the backend besides fetch: axios, and what is made of it. const http = axios.create({...})
+_MAKES_A_CLIENT = r"(?:axios|ky)\s*\.\s*(?:create|extend)\s*\("
+_NAMED_CLIENT = re.compile(r"([A-Za-z_$][\w$]*)\s*(?::[^=;]{0,100})?=\s*" + _MAKES_A_CLIENT)
+_DEFAULT_EXPORT = re.compile(r"(?:\bexport\s+default|\bmodule\.exports\s*=)\s*(?:(?P<made>" + _MAKES_A_CLIENT + r")|(?P<name>[A-Za-z_$][\w$]*))")
+_IMPORTED = re.compile(r"\bimport\s+(?P<names>[\w$\s{},*]{1,400}?)\s+from\s*['\"](?P<file>[^'\"\n]+)['\"]"
+                       r"|\b(?:const|let|var)\s+(?P<taken>[\w$]+|\{[^}]{1,400}\})\s*=\s*require\(\s*['\"](?P<from>[^'\"\n]+)['\"]")
 _EXPRESS_OBJECTS = {"app", "router", "api", "server", "routes"}
 
 
@@ -658,34 +653,71 @@ def _js_hidden_routes(source: str) -> int:
                 if m.group(1).lower() in _EXPRESS_OBJECTS or m.group(1).lower().endswith("router")])
 
 
-def _js_texts(source: str) -> List[str]:
-    """Every text without a space in it, with {} where a value is inserted."""
-    return [m.group(2) for m in re.finditer(r"(['\"`])([^'\"`\s]+)\1", re.sub(r"\$\{[^{}]*\}", "{}", source))]
+def js_clients(sources: Iterable[Tuple[str, str]]) -> Dict[str, Set[str]]:
+    """The names each file calls the backend by, besides fetch: axios, and what was made of it here or in the file
+    it is imported from."""
+    own: Dict[str, Set[str]] = {}
+    exported: Dict[str, str] = {}                    # file → the name its default export has there, "" for none
+    sources = list(sources)
+    for file, source in sources:
+        own[file] = {"axios", *_NAMED_CLIENT.findall(source)}
+        for m in _DEFAULT_EXPORT.finditer(source):
+            exported[file] = "axios" if m.group("made") else m.group("name")
+
+    @functools.lru_cache(maxsize=None)
+    def called(address: str) -> List[str]:
+        """The files an import may mean: './http' is http.ts or http/index.ts."""
+        name = re.sub(r"\.\w+$", "", address.rstrip("/").split("/")[-1])
+        return [f for f in own if (Path(f).parent.name if Path(f).stem == "index" else Path(f).stem) == name]
+
+    names = {file: set(found) for file, found in own.items()}
+    for file, source in sources:
+        for m in _IMPORTED.finditer(source):
+            address = m.group("file") or m.group("from")
+            taken = m.group("names") or m.group("taken")
+            whole = re.match(r"\s*([\w$]+)", taken)
+            if whole and (address == "axios" or any(exported.get(f) in own[f] for f in called(address))):
+                names[file].add(whole.group(1))      # import http from './http'
+            for there, _, here in re.findall(r"([\w$]+)\s*((?:\bas\b|:)\s*([\w$]+))?", re.sub(r"^[^{]*", "", taken)):
+                if any(there in own[f] and there != "axios" for f in called(address)):
+                    names[file].add(here or there)   # import { http as api } from './clients'
+    return names
 
 
-def js_calls(source: str, filename: str) -> List[ApiCall]:
+def js_calls(source: str, filename: str, clients: Iterable[str] = ("axios",)) -> List[ApiCall]:
     calls = []
+
+    def add(method: str, url: str, at: int, shape: Optional[shapes.Shape] = None) -> None:
+        shape = shape or shapes.Shape(source="the frontend", hidden={"body", "query"})
+        calls.append(ApiCall(method.upper(), _url_path(url), filename, _line(source, at), url[:80], shape))
+
     for m in _FETCH.finditer(source):
-        url, options = m.group(2), m.group(3) or ""
-        method = (_METHOD_OPTION.search(options) or [None, "GET"])[1].upper()
-        calls.append(ApiCall(method, _url_path(url), filename, _line(source, m.start()), url[:80],
-                             shapes.call_shape(source, m.start(), url)))
-    for m in _AXIOS.finditer(source):
-        calls.append(ApiCall(m.group(1).upper(), _url_path(m.group(3)), filename,
-                             _line(source, m.start()), m.group(3)[:80],
-                             shapes.call_shape(source, m.start(), m.group(3), m.group(1))))
+        options = shapes.options_of(source, m.start())
+        method = (_METHOD_OPTION.search(options) or [None, "GET"])[1]
+        add(method, m.group("url"), m.start(), shapes.call_shape(source, m.start(), m.group("url")))
+    client = r"(?<![\w$])(?:" + "|".join(sorted(map(re.escape, clients))) + ")"
+    direct = re.compile(client + r"\.(" + _METHODS + ")" + _TYPED + r"\(\s*" + _QUOTED, re.IGNORECASE | re.DOTALL)
+    for m in direct.finditer(source):
+        add(m.group(1), m.group("url"), m.start(), shapes.call_shape(source, m.start(), m.group("url"), m.group(1)))
     # Generated API clients: client.get({ url: '/api/items' }) and request({ method: 'GET', url: '/api/items' }).
     for m in _CLIENT_CALL.finditer(source):
-        block = shapes._balanced(source, m.end() - 1)
-        url = re.search(r"\burl\s*:\s*(['\"`])((?:\\.|(?!\1).)*)\1", block)
-        if url and _url_path(url.group(2)):
-            calls.append(ApiCall(m.group(1).upper(), _url_path(url.group(2)), filename, _line(source, m.start()),
-                                 url.group(2)[:80], shapes.Shape(source="the frontend", hidden={"body", "query"})))
+        url = _URL_OPTION.search(shapes._balanced(source, m.end() - 1))
+        if url and _url_path(url.group("url")):
+            add(m.group(1), url.group("url"), m.start())
     for m in _METHOD_URL.finditer(source):
-        if _url_path(m.group(3)):
-            calls.append(ApiCall(m.group(1).upper(), _url_path(m.group(3)), filename, _line(source, m.start()),
-                                 m.group(3)[:80], shapes.Shape(source="the frontend", hidden={"body", "query"})))
-    for m in _FETCH_DYNAMIC.finditer(source):
+        if _url_path(m.group("url")):
+            add(m.group(1), m.group("url"), m.start())
+    # axios({ url: '/api/items', method: 'POST' })
+    for m in re.finditer(client + r"(?:\.request)?" + _TYPED + r"\(\s*\{", source):
+        block = shapes._balanced(source, m.end() - 1)
+        url, method = _URL_OPTION.search(block), _METHOD_OPTION.search(block)
+        if url and _url_path(url.group("url")):
+            if not _METHOD_URL.search(block):
+                add(method.group(1) if method else "GET", url.group("url"), m.start())
+        else:
+            calls.append(ApiCall("?", "", filename, _line(source, m.start()), block[:80]))
+    dynamic = r"(?:\bfetch|" + client + r"(?:\.(?:" + _METHODS + "|request))?)" + _TYPED + r"\(\s*([A-Za-z_$][^,)\n]*)"
+    for m in re.finditer(dynamic, source, re.IGNORECASE):
         calls.append(ApiCall("?", "", filename, _line(source, m.start()), m.group(1).strip()[:80]))
     return calls
 
@@ -758,27 +790,29 @@ def spec_operations(path: Path, root: Path, text: str) -> Tuple[List[Route], str
     for spec in documents:
         if not isinstance(spec, dict) or not ("openapi" in spec or "swagger" in spec) or not spec.get("paths"):
             continue
-        if not isinstance(spec["paths"], dict):
-            unread += 1
+        main = shapes.SpecFile(spec, path, another_file, lost)
+        paths, paths_file = main.follow(spec["paths"])
+        if paths is None:
+            unread += not (isinstance(spec["paths"], dict) and "$ref" in spec["paths"])   # one that is lost is counted below
             continue
         base = ""
         servers = spec.get("servers")
         if isinstance(servers, list) and servers and isinstance(servers[0], dict):
             base = re.sub(r"^https?://[^/]+", "", str(servers[0].get("url", ""))).rstrip("/")
         base = base or str(spec.get("basePath") or "").rstrip("/")
-        for route_path, written in spec["paths"].items():
+        for route_path, written in paths.items():
             if str(route_path).startswith("x-"):          # an extension, not a path
                 continue
-            item, there = shapes.SpecFile(spec, path, another_file, lost).follow(written)
+            item, item_file = paths_file.follow(written)
             if item is None:
-                unread += not (isinstance(written, dict) and "$ref" in written)       # one that is lost is counted below
+                unread += not (isinstance(written, dict) and "$ref" in written)
                 continue
             for method in HTTP_METHODS:
                 if method not in item:
                     continue
-                operation = item[method]
-                if not isinstance(operation, dict):
-                    unread += 1
+                operation, there = item_file.follow(item[method])
+                if operation is None:
+                    unread += not (isinstance(item[method], dict) and "$ref" in item[method])
                     continue
                 shape = None
                 try:
@@ -865,6 +899,35 @@ _UNIQUE_INDEX = re.compile(
 _ALTER = re.compile(
     r"ALTER\s+TABLE\s+(?:ONLY\s+)?(?:IF\s+EXISTS\s+)?[`\"\[]?([\w.]+)[`\"\]]?\s+ADD\s+(?:CONSTRAINT\s+[`\"\[]?[^\s`\"\]]+[`\"\]]?\s+)?"
     r"(PRIMARY\s+KEY|FOREIGN\s+KEY|UNIQUE)\s*\(([^)]*)\)(?:\s*REFERENCES\s+[`\"\[]?([\w.]+))?", re.IGNORECASE)
+
+
+# Where a migration file says how to undo itself: -- +goose Down, -- migrate:down, -- rollback
+_WAY_BACK = re.compile(r"^\s*--\s*(?:\+\s*(?:goose|migrate)\s+down|migrate:down|down|rollback)\b", re.IGNORECASE | re.MULTILINE)
+_ALTERED = re.compile(r"ALTER\s+TABLE\s+(?:ONLY\s+)?(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?[`\"\[]?([\w.]+)[`\"\]]?\s+([^;]*)", re.IGNORECASE)
+_RENAMED = re.compile(r"RENAME\s+(?:COLUMN\s+)?(?!TO\b)[`\"\[]?(\w+)[`\"\]]?\s+TO\s+[`\"\[]?(\w+)", re.IGNORECASE)
+_DROPPED = re.compile(r"DROP\s+(?:COLUMN\s+)?(?:IF\s+EXISTS\s+)?(?!CONSTRAINT\b|PRIMARY\b|FOREIGN\b|INDEX\b|KEY\b)[`\"\[]?(\w+)",
+                      re.IGNORECASE)
+
+
+def apply_column_changes(tables: List[Table], source: str) -> None:
+    """ALTER TABLE orders ADD COLUMN note TEXT, DROP COLUMN old, RENAME COLUMN a TO b."""
+    by_name = {t.name.lower(): t for t in tables}
+    for m in _ALTERED.finditer(re.sub(r"--[^\n]*|/\*.*?\*/", " ", source, flags=re.DOTALL)):
+        table = by_name.get(m.group(1).split(".")[-1].lower())
+        for part in _split_columns(m.group(2)) if table else []:
+            added = re.match(r"ADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(.+)", part, re.IGNORECASE | re.DOTALL)
+            renamed, dropped = _RENAMED.match(part), _DROPPED.match(part)
+            if added:
+                # Read like a table with this one column. ADD CONSTRAINT gives none.
+                body = re.sub(r"^\((.*)\)$", r"\1", added.group(1).strip(), flags=re.DOTALL)
+                for new in [c for t in sql_tables(f"CREATE TABLE t ({body});", "") for c in t.columns]:
+                    if new.name.lower() not in {c.name.lower() for c in table.columns}:
+                        table.columns.append(new)
+            for column in table.columns:
+                if renamed and column.name.lower() == renamed.group(1).lower():
+                    column.name = renamed.group(2)
+            if dropped:
+                table.columns = [c for c in table.columns if c.name.lower() != dropped.group(1).lower()]
 
 
 def apply_sql_alterations(tables: List[Table], source: str) -> None:
@@ -994,10 +1057,11 @@ def sqlmodel_tables(trees) -> List[Table]:
 # ── Model ─────────────────────────────────────────────────────────────────────
 
 
-def _attach_handler_data(model: AppModel, trees: List[Tuple[str, ast.AST]], aliases: Dict[str, str]) -> None:
+def _attach_handler_data(model: AppModel, trees: List[Tuple[str, ast.AST]]) -> None:
     """Follow each Python handler into the code it calls and record its data access."""
     index = data_access.index_functions(trees)
-    models = shapes.pydantic_models(trees)
+    models, simple = shapes.pydantic_models(trees), shapes.simple_types(trees)
+    aliases = shapes.type_aliases(trees)
     by_place = {}
     for file, tree in trees:
         for node in ast.walk(tree):
@@ -1007,14 +1071,14 @@ def _attach_handler_data(model: AppModel, trees: List[Tuple[str, ast.AST]], alia
         node = by_place.get((route.file, route.line, route.handler))
         if node is not None:
             route.data = data_access.handler_data(node, route.file, index)
-            route.shape = shapes.handler_shape(node, route.path, models, aliases)
+            route.shape = shapes.handler_shape(node, route.path, models, aliases, simple)
 
 
 def build_model(root_path: str) -> AppModel:
     root = Path(root_path).resolve()
     model = AppModel(root=str(root))
-    written: Counter = Counter()       # (file, mark) of every SQL statement in the source
-    hidden_routes = 0
+    written: Counter = Counter()       # (file, text) of every SQL statement in the source
+    hidden_routes: List[str] = []      # the file of each route whose address is not written there
     trees: List[Tuple[str, ast.AST]] = []
     sources: List[Tuple[str, str]] = []
     for path, rel, source in _files(root, (".py",), model, lambda r: not _left_out(r)):
@@ -1039,17 +1103,19 @@ def build_model(root_path: str) -> AppModel:
                     table.line += node.lineno - 1
                     model.tables.append(table)
         paths = [path for _, _, path in _route_decorators(tree)]
-        hidden_routes += len([path for path in paths if _const(path) is None])
+        hidden_routes += [rel for path in paths if _const(path) is None]
         texts = list(data_access.texts(tree, without=[path for path in paths if _const(path) is not None]))
-        written.update((rel, data_access.mark(text)) for text in texts if data_access.is_sql(text))
+        written.update((rel, text) for text in texts if data_access.is_sql(text))
         _note_addresses(model, rel, texts)
     model.tables += sqlmodel_tables(trees)
     apply_router_prefixes(model.routes, trees)
-    _attach_handler_data(model, trees, aliases)
+    _attach_handler_data(model, trees)
     types: Dict[str, Tuple[Dict[str, bool], bool]] = {}
     js_sources: List[Tuple[str, str]] = []
-    for path, rel, source in _files(root, JS_ENDINGS, model,
-                                    lambda r: not _js_test(r)):
+    js_files = [(path, rel, shapes.script(source).code)
+                for path, rel, source in _files(root, JS_ENDINGS, model, lambda r: not _js_test(r))]
+    clients = js_clients([(rel, source) for _, rel, source in js_files])
+    for path, rel, source in js_files:
         if path.suffix.lower() in (".ts", ".tsx", ".mts", ".cts", ".vue", ".svelte"):
             for name, value in shapes.ts_types(source).items():
                 # Two different types of one name: the body cannot be told, so neither is used.
@@ -1057,12 +1123,12 @@ def build_model(root_path: str) -> AppModel:
         if _js_test(path.relative_to(root)):
             continue
         model.names_read.append(rel)
-        routes, calls = js_routes(source, rel), js_calls(source, rel)
+        routes, calls = js_routes(source, rel), js_calls(source, rel, clients[rel])
         model.routes += routes
         model.calls += calls
-        hidden_routes += _js_hidden_routes(source)
-        written.update((rel, mark) for mark in js_data_access.statements(source))
-        _note_addresses(model, rel, _js_texts(source), [seen.path for seen in routes + calls if seen.path])
+        hidden_routes += [rel] * _js_hidden_routes(source)
+        written.update((rel, text) for text in js_data_access.statements(source))
+        _note_addresses(model, rel, js_data_access.addresses(source), [seen.path for seen in routes + calls if seen.path])
         js_sources.append((rel, source))
     shapes.resolve_body_types([c.shape for c in model.calls if c.shape], types)
     if any(r.handler_source for r in model.routes):
@@ -1073,6 +1139,7 @@ def build_model(root_path: str) -> AppModel:
     sql_sources = []
     for _, rel, source in _files(root, (".sql",), model):
         model.names_read.append(rel)
+        source = _WAY_BACK.split(source)[0]
         # A table dropped by this file is gone, unless the file creates it again further down
         # (the usual "DROP TABLE IF EXISTS x; CREATE TABLE x" at the top of a schema).
         created_here = sql_tables(source, rel)
@@ -1080,11 +1147,11 @@ def build_model(root_path: str) -> AppModel:
             name, drop_line = m.group(1).split(".")[-1].lower(), _line(source, m.start())
             model.tables = [t for t in model.tables if t.name.lower() != name]
             created_here = [t for t in created_here if t.name.lower() != name or t.line > drop_line]
-        written.update((rel, data_access.mark(text)) for text in re.sub(r"--[^\n]*", "", source).split(";")
-                       if data_access.is_sql(text))
+        written.update((rel, text) for text in re.sub(r"--[^\n]*", "", source).split(";") if data_access.is_sql(text))
         sql_sources.append(source)
         model.tables += created_here
-    for source in sql_sources:      # a later migration may add a key to a table from an earlier one
+    for source in sql_sources:      # a later migration may add a column or a key to a table from an earlier one
+        apply_column_changes(model.tables, source)
         apply_sql_alterations(model.tables, source)
     for path, rel, source in _files(root, (".yaml", ".yml", ".json"), model, _may_be_a_spec, _is_large_spec):
         operations, problem = spec_operations(path, root, source)
@@ -1109,12 +1176,17 @@ def build_model(root_path: str) -> AppModel:
         # A capitalised name passed to the ORM that is not a known model is not data access.
         route.data.accesses = [a for a in route.data.accesses if a.table]
     # Each place counts once, however many handlers run through it.
-    model.unreadable = {"requests": len({(c.file, c.line, c.raw) for c in model.calls if not c.path}),
-                        "statements": len({place for r in model.routes if r.data for place in r.data.unreadable}),
-                        "routes": hidden_routes}
-    followed = {(a.file, a.line, a.statement) for r in model.routes if r.data for a in r.data.accesses if a.statement}
-    for file, mark in (written - Counter((file, mark) for file, _, mark in followed)).elements():
-        model.loose_statements.setdefault(mark, []).append(file)
+    unread = {place for r in model.routes if r.data for place in r.data.unreadable}
+    model.unreadable = {"requests": [file for file, _, _ in sorted({(c.file, c.line, c.raw) for c in model.calls if not c.path})],
+                        "statements": [file for file, _ in sorted(unread)], "routes": hidden_routes}
+    followed = Counter((file, mark) for file, _, mark in {
+        (a.file, a.line, a.statement) for r in model.routes if r.data for a in r.data.accesses if a.statement})
+    for (file, text), count in written.items():
+        mark = data_access.mark(text)
+        seen_run = min(count, followed[file, mark])
+        followed[file, mark] -= seen_run
+        if count > seen_run:
+            model.loose_statements.setdefault(mark, (text, []))[1].extend([file] * (count - seen_run))
     return model
 
 
@@ -1162,10 +1234,12 @@ _ADDRESSES_ONE_ROW = re.compile(r"\{\}(/(edit|update|delete|remove|destroy|patch
 
 def rests_on(route: Route, access: Optional[data_access.DataAccess] = None) -> List[str]:
     """Finding.relies_on for a finding about a route, or about what its handler does with the database."""
-    names = ["routes", f"route {route.method} {route.path}"]
-    if access is not None:
-        names += ["statements", access.statement]
-    return [name for name in names if name]
+    return [f"route {route.method} {route.path}"] + (reached_by(route, access) if access is not None else [])
+
+
+def reached_by(route: Route, access: data_access.DataAccess) -> List[str]:
+    name = f"{route.method} {route.path}"
+    return [mark for mark in (access.statement,) if mark] + [f"handler {name}", f"rows {name} {access.table}"]
 
 
 def ownership_gap(route: Route, all_tables: List[Table]):
@@ -1212,13 +1286,14 @@ def _audit_data_access(model: AppModel, add) -> None:
     followed = [r for r in model.routes if r.data is not None]
     tables = {t.name.lower(): t for t in model.tables}
     touched: Set[str] = set()
-    reported: Set[Tuple[str, str, int]] = set()
+    reported: Dict[Tuple[str, str, int], Finding] = {}
 
     def once(group, title, detail, access) -> None:
         key = (title, access.file, access.line)
         if key not in reported:
-            reported.add(key)
-            add(group, title, detail, f"{access.file}:{access.line}", relies_on=["statements", access.statement])
+            reported[key] = add(group, title, detail, f"{access.file}:{access.line}")
+        known = reported[key].relies_on              # by every route that runs this statement
+        known += [name_ for name_ in reached_by(route, access) if name_ not in known]
 
     for route in followed:
         name = f"{route.method} {route.path}"
@@ -1290,8 +1365,7 @@ def _audit_shapes(model: AppModel, add) -> None:
         if route is not None and route.shape is not None and op.shape is not None:
             name = f"{route.method} {route.path}"
             for f in shapes.compare_spec_to_backend(name, op.shape, route.shape, _where(route)):
-                add(f.group, f.title, f.detail, f.where,
-                    relies_on=rests_on(route) + [f"spec {f.about} {name}", f"backend {f.about} {name}"])
+                add(f.group, f.title, f.detail, f.where, relies_on=rests_on(route) + f.sides(name, "spec"))
     seen: Set[Tuple[str, str]] = set()
     for call in model.calls:
         if not call.path or call.shape is None:
@@ -1303,9 +1377,8 @@ def _audit_shapes(model: AppModel, add) -> None:
         for f in shapes.compare_frontend_to_backend(name, call.shape, route.shape, _where(call)):
             if (f.title, f.where) not in seen:
                 seen.add((f.title, f.where))
-                add(f.group, f.title, f.detail, f.where,
-                    relies_on=["requests", f"call {call.method} {_show(call.path)}", f"frontend {f.about} {name}"]
-                    + rests_on(route) + [f"backend {f.about} {name}"])
+                add(f.group, f.title, f.detail, f.where, relies_on=[
+                    f"call {call.method} {_show(call.path)}", *rests_on(route), *f.sides(name, "frontend")])
 
 
 def _names_a_table(column: str, tables: List[Table]) -> bool:
@@ -1326,8 +1399,10 @@ def audit(model: AppModel, requirements: Optional[list] = None, links: Optional[
     report = AuditReport(model=model)
     report.inputs = [name for name, given in (("requirements", requirements), ("links", links), ("permissions", policy))
                      if given is not None]
-    def add(group, title, detail, where, check="", method="", path="", relies_on=()):
+
+    def add(group, title, detail, where, check="", method="", path="", relies_on=()) -> Finding:
         report.findings.append(Finding(group, title, detail, where, check, method, path, relies_on=list(relies_on)))
+        return report.findings[-1]
 
     route_keys = {r.key for r in model.routes}
     spec_keys = {o.key for o in model.spec_operations}
@@ -1352,7 +1427,7 @@ def audit(model: AppModel, requirements: Optional[list] = None, links: Optional[
                 add("wrong_now", f"The frontend calls {call.method} {_show(call.path)}, which no backend route defines",
                     "A user action that makes this request will fail." + hint, _where(call),
                     check="exists", method=call.method, path=_show(call.path),
-                    relies_on=["requests", f"route {call.method} {_show(call.path)}"])
+                    relies_on=[f"call {call.method} {_show(call.path)}"])
 
     # Spec against backend.
     if model.spec_operations and model.routes:
@@ -1360,7 +1435,7 @@ def audit(model: AppModel, requirements: Optional[list] = None, links: Optional[
             if not _match(op.key, route_keys):
                 add("wrong_now", f"The API spec documents {op.method} {op.path}, which the backend does not implement",
                     "Anyone building against the spec will call something that is not there.", op.file,
-                    check="exists", method=op.method, path=op.path, relies_on=[f"route {op.method} {op.path}"])
+                    check="exists", method=op.method, path=op.path, relies_on=[f"operation {op.method} {op.path}"])
         for route in model.routes:
             if not _match(route.key, spec_keys):
                 add("likely", f"{route.method} {route.path} is not in the API spec",
@@ -1410,7 +1485,7 @@ def audit(model: AppModel, requirements: Optional[list] = None, links: Optional[
         else:
             for route in uncalled:
                 add("unclear", f"Nothing in the frontend calls {route.method} {route.path}",
-                    "It may serve another client, or it may be dead code.", _where(route))
+                    "It may serve another client, or it may be dead code.", _where(route), relies_on=rests_on(route))
 
     _audit_data_access(model, add)
     _audit_shapes(model, add)

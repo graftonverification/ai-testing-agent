@@ -243,6 +243,7 @@ def test_no_route_is_lost_from_the_table_by_its_name(tmp_path, answers):
 def test_a_mistake_in_the_journeys_file_is_not_a_pass(tmp_path):
     run = agent.run(agent.Config(path=_clean(tmp_path), journey_problems=["J2: unknown step `clik`"]))
     assert run.report.not_done == ["Carry out journeys: J2: unknown step `clik`"] and run.report.exit_code == 3
+    assert next(s for s in run.steps if s.name == "Carry out journeys").detail == "the journeys file has no journey that could be used"
 
 
 def test_without_an_address_nothing_is_sent_anywhere(source):

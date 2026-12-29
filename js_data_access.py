@@ -16,11 +16,12 @@ ownership check needs.
 
 from __future__ import annotations
 
+import functools
 import re
 from typing import Dict, List, Set, Tuple
 
 import data_access
-from shapes import _balanced
+from shapes import _balanced, script
 
 MAX_DEPTH = 4
 
@@ -33,15 +34,18 @@ _PRISMA = re.compile(
     r"(findMany|findFirst|findFirstOrThrow|findUnique|findUniqueOrThrow|count|aggregate|groupBy|"
     r"create|createMany|update|updateMany|upsert|delete|deleteMany)\s*\(")
 _PRISMA_WRITES = {"create", "createMany", "update", "updateMany", "upsert", "delete", "deleteMany"}
-_STRING = re.compile(r"(['\"`])((?:\\.|(?!\1).)*)\1", re.DOTALL)
-_SQL_STRING = re.compile(r"(['\"`])(\s*(?:SELECT|INSERT|UPDATE|DELETE)\b(?:\\.|(?!\1).)*)\1", re.DOTALL | re.IGNORECASE)
 _IDENT = re.compile(r"[A-Za-z_$][\w$]*")
 _CALL = re.compile(r"(?<![.\w$])([A-Za-z_$][\w$]*)\s*\(|\.([A-Za-z_$][\w$]*)\s*\(")
 _COMPARE = re.compile(r"([\w$.?!\[\]'\"]+)\s*(?:===|!==|==|!=)\s*([\w$.?!\[\]'\"]+)")
 # db.query(sql), pool.execute(QUERIES.create), db.query({text: SQL}), db.query(ordersOf(id)): a statement
-# that is run by its name.
-_RUN_BY_NAME = re.compile(r"\.\$?(?:query|execute|raw|queryRawUnsafe|executeRawUnsafe)\s*(?:<[^;(){}]*>)?"
-                          r"\(\s*(?:\{\s*text\s*:\s*)?([A-Za-z_$][\w$.]*)\s*(?:\[[^\]]*\]\s*)?([,)}(])")
+# that is run by its name. `get` and `all` mean that only when they are asked of a database.
+_RUN_BY_NAME = re.compile(
+    r"(?:\.\$?(?:query|execute|raw|prepare|queryRawUnsafe|executeRawUnsafe|oneOrNone|manyOrNone)"
+    r"|\b(?:\w*(?:[dD]b|[dD]atabase|[pP]ool|[cC]onn|[cC]onnection|[sS]qlite)|client|pg|sql|tx?|trx)"
+    r"\.(?:get|all|run|each|exec|any|one|none|many|multi|result))\s*(?:<[^;(){}]*>)?"
+    r"\(\s*(?:\{\s*text\s*:\s*)?([A-Za-z_$][\w$.]*)\s*(?:\[[^\]]*\]\s*)?([,)}(])")
+# rows.find((row) => ...), rows.find(function (row) {...}): a list is asked, not the database.
+_GIVES_A_FUNCTION = re.compile(r"\(\s*(?:async\b\s*)?(?:function\b|\([^()]*\)\s*(?::[^=]{0,80})?=>|[A-Za-z_$][\w$]*\s*=>)")
 _KEYWORDS = {"if", "for", "while", "switch", "catch", "function", "return", "await", "typeof", "new", "throw"}
 
 FunctionIndex = Dict[str, List[Tuple[str, str, int]]]   # name → [(file, body, line)]
@@ -56,14 +60,52 @@ def _filled(text: str) -> str:
     return re.sub(r"\$\{[^}]*\}", "{}", text)
 
 
+def _whole_texts(source: str) -> List[Tuple[int, int, str]]:
+    """Every text in a file, as (start, end, text). 'SELECT id ' + 'FROM orders' is one."""
+    found: List[Tuple[int, int, str]] = []
+    for start, end in script(source).texts:
+        if found and _PLUS.fullmatch(source, found[-1][1], start):
+            first, _, text = found.pop()
+            found.append((first, end, text + source[start + 1:end - 1]))
+        else:
+            found.append((start, end, source[start + 1:end - 1]))
+    return found
+
+
+def texts(source: str) -> List[str]:
+    """Every text in a file, with {} where a value is inserted."""
+    return [_filled(text) for _, _, text in _whole_texts(source)]
+
+
+def _words(source: str) -> Set[str]:
+    """The names in the code itself, and its texts of one word, but not render("orders")."""
+    code, at = [], 0
+    for start, end in script(source).texts:
+        before = re.search(r"([\w$]+)\s*\(\s*\Z", source[max(at, start - 40):start])
+        code += [source[at:start], "" if before and before.group(1) in data_access.PAGES else source[start + 1:end - 1]
+                 if _IDENT.fullmatch(source, start + 1, end - 1) else ""]
+        at = end
+    return set(_IDENT.findall(" ".join(code + [source[at:]])))
+
+
+_PLUS = re.compile(r"\s*\+\s*")
+# <Link to="/orders">, <Route path="/orders">, router.push("/orders"): a page of the frontend, not the backend.
+_A_PAGE = re.compile(r"(?:(?<!const )(?<!let )(?<!var )\b(?:to|href|path)\s*=\s*\{?|\b(?:navigate|redirect|revalidatePath|push|replace)\()\s*\Z")
+
+
+def addresses(source: str) -> List[str]:
+    """The texts that may be the address of a request."""
+    return [_filled(text) for start, _, text in _whole_texts(source) if not _A_PAGE.search(source, max(0, start - 40), start)]
+
+
+@functools.lru_cache(maxsize=None)
 def _asks_the_database(body: str) -> bool:
     return bool(_PRISMA.search(body) or statements(body))
 
 
 def statements(source: str) -> List[str]:
-    """The mark of every SQL statement written in a file, whatever is done with it."""
-    return [data_access.mark(_filled(m.group(2))) for m in _SQL_STRING.finditer(source)
-            if data_access.is_sql(_filled(m.group(2)))]
+    """Every SQL statement written in a file, whatever is done with it."""
+    return [text for text in texts(source) if data_access.is_sql(text)]
 
 
 def index_functions(sources: List[Tuple[str, str]]) -> FunctionIndex:
@@ -108,6 +150,7 @@ def handler_data(body: str, file: str, line: int, index: FunctionIndex) -> data_
         seen.add((where, start_line))
         data.functions_followed += 1
         data.names.update(_IDENT.findall(text))
+        data.words |= _words(text)
         for m in _PRISMA.finditer(text):
             call = _balanced(text, m.end() - 1)
             kind = "write" if m.group(2) in _PRISMA_WRITES else "read"
@@ -119,14 +162,13 @@ def handler_data(body: str, file: str, line: int, index: FunctionIndex) -> data_
                 filters=list(dict.fromkeys(filters)), sql=False))
             data.names.update(keys)
             data.checked.update(filters)
-        for m in _STRING.finditer(text):
-            value = m.group(2)
+        for begin, _, value in _whole_texts(text):
             if not data_access._IS_SQL.match(value) and not (
                     data_access._IS_SQL_ANY_CASE.match(value)
-                    and re.search(r"\b(query|execute|raw|run|all|get|prepare|sql)\w*\s*[(`]\s*$", text[:m.start()])):
+                    and re.search(r"\b(query|execute|raw|run|all|get|prepare|sql)\w*\s*[(`]\s*$", text[max(0, begin - 80):begin])):
                 continue
-            built = m.group(1) == "`" and "${" in value
-            found = data_access.parse_sql(_filled(value), where, start_line + text.count("\n", 0, m.start()), built)
+            built = text[begin] == "`" and "${" in value
+            found = data_access.parse_sql(_filled(value), where, start_line + text.count("\n", 0, begin), built)
             for access in found:
                 access.statement = data_access.mark(_filled(value))
                 access.inserted = sorted(set(re.findall(r"\$\{\s*([A-Za-z_$][\w$]*)", value)))
@@ -149,7 +191,8 @@ def handler_data(body: str, file: str, line: int, index: FunctionIndex) -> data_
             # Follow a call only when the project defines exactly one function of that name.
             if name not in _KEYWORDS and len(targets) == 1 and (targets[0][0], targets[0][2]) not in seen:
                 visit(targets[0][1], targets[0][0], targets[0][2], depth + 1)
-            elif name not in _KEYWORDS and len(targets) > 1 and any(_asks_the_database(t[1]) for t in targets):
+            elif (name not in _KEYWORDS and len(targets) > 1 and any(_asks_the_database(t[1]) for t in targets)
+                  and not (m.group(2) and _GIVES_A_FUNCTION.match(text, m.end() - 1))):
                 data.unreadable.add((where, start_line + text.count("\n", 0, m.start())))
 
     visit(body, file, line, 0)

@@ -573,7 +573,8 @@ def run(cfg: Config, workdir: Optional[Path] = None, today: Optional[datetime.da
     # 5. Carry out the written journeys.
     journey_results: list = []
     if not cfg.journeys:
-        steps.append(Step("Carry out journeys", "not run", "no journeys file was given"))
+        steps.append(Step("Carry out journeys", "not run", "the journeys file has no journey that could be used"
+                          if cfg.journey_problems else "no journeys file was given"))
     elif not cfg.url:
         steps.append(Step("Carry out journeys", "not run", "no address of a test environment was given (--url)"))
     elif not answered:       # in the browser every journey would look like a fault

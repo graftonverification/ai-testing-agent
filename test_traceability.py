@@ -121,6 +121,25 @@ def test_command_line(tmp_path):
 # ---- generated tests carry the requirement ids they were written for ----
 
 
+def test_a_folder_that_does_not_exist_and_a_file_that_cannot_be_read_are_named(tmp_path):
+    asked = tmp_path / "reqs.md"
+    asked.write_text("REQ-1 Users can pay.\nREQ-2 Users can sign out.\n")
+    file = tmp_path / "test_pay.py"
+    file.write_text("# Requirement: REQ-1\ndef test_pay():\n    pass\n\nclass TestOut:\n    # Requirement: REQ-2\n    def test_out(self):\n        pass\n")
+
+    def run(*paths):
+        ended = subprocess.run([sys.executable, "cli.py", "trace", str(asked), *map(str, paths)], capture_output=True, text=True)
+        return ended.returncode, ended.stdout
+
+    code, said = run(tmp_path / "test")
+    assert code == 2 and f"Tests not found: {tmp_path / 'test'}" in said and "REQ-2" not in said
+    assert run(file)[0] == 0 and run(f"{file}::test_pay", f"{file}::TestOut")[0] == 0
+    code, said = run(f"{file}::TestOut::test_out")
+    assert code == 1 and "**REQ-1**" in said and "**REQ-2**" not in said.split("no test")[-1]
+    (tmp_path / "test_null.py").write_bytes(b"x = 1\n\0\n")
+    assert f"`{tmp_path / 'test_null.py'}`: it is not text" in run(file, tmp_path / "test_null.py")[1]
+
+
 def test_generated_code_is_tagged_and_then_traces():
     code = textwrap.dedent(
         '''

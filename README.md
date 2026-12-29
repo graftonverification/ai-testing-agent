@@ -145,8 +145,9 @@ python cli.py audit examples/audit-demo    # a small sample with planted problem
 ```
 
 `audit` reads the source and needs no model and no running application. It finds backend
-routes (FastAPI, Flask, Express), frontend requests (`fetch`, `axios`), OpenAPI specs and
-database tables (SQL `CREATE TABLE` in `.sql` files or Python strings, SQLAlchemy models), then reports where they disagree:
+routes (FastAPI, Flask, Express), frontend requests (`fetch`, `axios` and what is made with
+`axios.create` or `ky.create`), OpenAPI specs and database tables (SQL `CREATE TABLE` in `.sql`
+files or Python strings, SQLAlchemy models), then reports where they disagree:
 
 - **Wrong now:** the frontend calls a route that does not exist; the spec documents an
   operation nobody implemented; the spec says a route needs authentication and the code

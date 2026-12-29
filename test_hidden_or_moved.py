@@ -102,10 +102,10 @@ SEND = "  return fetch('/api/orders', {method: 'POST', body: JSON.stringify(%s)}
 HIDDEN = {
     "the address in a constant, axios": (
         *_calls("axios.get('/api/ordrs')", "axios.get(ORDERS)", "const ORDERS = '/api/ordrs';\n"), UNKNOWN,
-        "`/api/ordrs` is still written in `web.js`"),
+        "An address that can be `/api/ordrs` stands in `web.js`"),
     "the address in two parts": (
         *_calls("fetch('/api/ordrs')", "fetch(BASE + '/ordrs')", "const BASE = '/api';\n"), UNKNOWN,
-        "`/api/ordrs` is still written in `web.js`"),
+        "An address that can be `/api/ordrs` stands in `web.js`"),
     "the statement in a constant": (
         _handler(f"fetch('{SQL}', user.id)"), _handler("fetch(MINE, user.id)", f"MINE = '{SQL}'\n\n\n"), COLUMN,
         "A database statement is still written in `app.py`"),
@@ -115,10 +115,10 @@ HIDDEN = {
         "A database statement is still written in `app.py`"),
     "the route in a constant, Flask": (
         _flask("'/admin/purge'"), _flask("PURGE", "PURGE = '/admin/purge'\n\n\n", ONE_MORE), PURGE,
-        "`/admin/purge` is still written in `app.py`"),
+        "An address that can be `/admin/purge` stands in `app.py`"),
     "the route in a constant, Express": (
         _express("'/admin/purge'"), _express("PURGE", "const PURGE = '/admin/purge';\n", "app.get('/help', help);\n"), PURGE,
-        "`/admin/purge` is still written in `app.js`"),
+        "An address that can be `/admin/purge` stands in `app.js`"),
     # Where the address is written nowhere, only the number of such places tells.
     "an address given by the caller, axios": (
         *_calls("axios.get('/api/ordrs')", "axios.get(address)"), UNKNOWN,

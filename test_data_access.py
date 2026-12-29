@@ -2,6 +2,8 @@
 
 import ast
 
+import pytest
+
 import app_audit
 import data_access
 
@@ -30,6 +32,52 @@ def test_sql_statements_are_read():
     delete = data_access.parse_sql("DELETE FROM orders WHERE id = ?")[0]
     assert (delete.kind, delete.filters) == ("write", ["id"])
     assert data_access.parse_sql("Hello") == []
+
+
+@pytest.mark.parametrize("statement, touched", [
+    ("WITH mine AS (SELECT id FROM orders WHERE user_id = ?), paid (id) AS (SELECT id FROM bills) "
+     "SELECT mine.id FROM mine JOIN paid ON paid.id = mine.id JOIN shops ON shops.id = mine.id",
+     [("read", "orders"), ("read", "bills"), ("read", "shops")]),
+    ("WITH gone AS (DELETE FROM orders WHERE id = ? RETURNING id) INSERT INTO old (id) SELECT id FROM gone",
+     [("write", "orders"), ("write", "old")]),
+    ("INSERT OR IGNORE INTO orders (title) VALUES (?)", [("write", "orders")]),
+    ("REPLACE INTO orders (title) VALUES (?)", [("write", "orders")]),
+    ("UPDATE orders AS o SET title = ? WHERE o.user_id = ?", [("write", "orders")]),
+    ("UPDATE ONLY orders o SET title = ? WHERE o.user_id = ?", [("write", "orders")]),
+])
+def test_other_ways_to_write_a_statement_are_read(statement, touched):
+    read = data_access.parse_sql(statement)
+    assert [(a.kind, a.table) for a in read] == touched == [(a.kind, a.table) for a in data_access.parse_sql(statement.lower())]
+    assert "user_id" not in statement or "user_id" in read[0].filters
+
+
+@pytest.mark.parametrize("call, hidden", [
+    ("db.execute(MINE)", True), ("db.execute(statements.mine)", True), ("db.execute(QUERIES['mine'])", True),
+    ("db.execute('BEGIN')", False), ("db.execute('PRAGMA foreign_keys = ON')", False), ("db.execute('SELECT 1')", False),
+    ("db.execute('SET LOCAL role = %s' % role)", False), ("db.execute('CREATE TEMP TABLE t (id INTEGER)')", False),
+    ("db.execute('select id from orders')", False)])
+def test_a_statement_that_is_kept_elsewhere_is_noticed(call, hidden):
+    assert bool(_data(f"def handler(db, role):\n    return {call}\n").unreadable) == hidden
+
+
+def test_a_statement_in_a_variable_is_read_in_any_letters():
+    data = _data("def handler(db, user):\n    mine = 'select id from orders where user_id = ?'\n    note = 'select one from the list'\n"
+                 "    return db.execute(mine, (user.id,))\n")
+    assert [(a.table, a.filters) for a in data.accesses] == [("orders", ["user_id"])] and not data.unreadable
+
+
+@pytest.mark.parametrize("asked, filters", [
+    ("Order.query.get_or_404(order_id)", []), ("Order.query.get(order_id)", []),
+    ("Order.query.filter_by(id=order_id, user_id=user.id).first_or_404()", ["user_id"]),
+    ("Order.query.filter(Order.id == order_id, Order.user_id == user.id).one()", ["user_id"])])
+def test_a_model_asked_through_its_query_is_read(tmp_path, asked, filters):
+    (tmp_path / "app.py").write_text(
+        "class Order(db.Model):\n    __tablename__ = 'orders'\n    id = db.Column(db.Integer, primary_key=True)\n    user_id = db.Column(db.Integer)\n"
+        f"@app.route('/orders/<int:order_id>')\n@login_required\ndef one(order_id):\n    return {asked}\n")
+    model = app_audit.build_model(str(tmp_path))
+    assert [(a.kind, a.table) for a in model.routes[0].data.accesses] == [("read", "orders")]
+    owner = [f.title for f in app_audit.audit(model).findings if "who owns" in f.title]
+    assert owner == ([] if filters else ["GET /orders/<int:order_id> reads `orders` without checking who owns the row"])
 
 
 def test_ordinary_sentences_are_not_taken_for_sql():

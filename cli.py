@@ -913,15 +913,19 @@ def _refuse_empty_options(args):
             sys.exit(2)
 
 
-def _check_tests_option(args):
-    """--validate needs --tests, and every path given there has to exist: a folder that does not holds no failing test."""
-    if args.validate and not args.tests:
-        print("❌ --validate needs --tests.")
-        sys.exit(2)
-    for path in args.tests or []:
+def _refuse_missing_tests(paths):
+    """Every path has to exist: a folder that does not holds no failing test, and no test of a requirement."""
+    for path in paths or []:
         if not Path(path.split("::")[0]).exists():
             print(f"❌ Tests not found: {path}")
             sys.exit(2)
+
+
+def _check_tests_option(args):
+    if args.validate and not args.tests:
+        print("❌ --validate needs --tests.")
+        sys.exit(2)
+    _refuse_missing_tests(args.tests)
 
 
 def _read_given(what, path):
@@ -1360,6 +1364,7 @@ def cmd_trace(args):
     """Requirement traceability: which requirement does each test check?"""
     import traceability
 
+    _refuse_missing_tests(args.tests)
     requirements = _read_requirements(args.requirements)
     report = traceability.trace(requirements, args.tests)
     markdown = traceability.render_markdown(report)

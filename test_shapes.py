@@ -2,6 +2,8 @@
 
 import ast
 
+import pytest
+
 import app_audit
 import shapes
 
@@ -55,6 +57,58 @@ def test_a_fastapi_handler_declares_body_query_and_response():
     raw = shapes.handler_shape(funcs["raw"], "/raw", models)
     assert raw.body is None and raw.body_open and raw.query is None
     assert shapes.handler_shape(funcs["not_a_route"], "/", models) is None
+
+
+def test_parameters_say_in_many_ways_where_they_come_from():
+    source = (
+        "class Item(BaseModel):\n    name: str\n"
+        "class Page(BaseModel):\n    page: int\n    size: int = 20\n"
+        "class Channel(str, Enum):\n    web = 'web'\n"
+        "ItemId = NewType('ItemId', int)\n"
+        "Limit = Annotated[int, Query(le=100)]\n"
+        "Me = Annotated[User, Depends(current_user)]\n"
+        "@app.post('/items')\n"
+        "def save(item: Annotated[Item, Body()], me: Me, key: Annotated[str, Header()], channel: Channel, other: ItemId, limit: Limit = 10,\n"
+        "         lang: Literal['en', 'de'] = 'en', dry: Annotated[bool, Query()] = False, tasks: BackgroundTasks = None) -> Item: ...\n"
+        "@app.get('/items')\n"
+        "def find(page: Annotated[Page, Query()], me: Me) -> List[Item]: ...\n"
+        "@app.put('/items')\n"
+        "def nested(item: Item = Body(embed=True)) -> dict: ...\n"
+        "@app.delete('/items')\n"
+        "def unknown(item: Thing) -> Item: ...\n")
+    trees = [("a.py", ast.parse(source))]
+    known = shapes.pydantic_models(trees), shapes.type_aliases(trees), shapes.simple_types(trees)
+    funcs = {n.name: n for n in ast.walk(trees[0][1]) if isinstance(n, ast.FunctionDef)}
+    read = {name: shapes.handler_shape(func, "/items", *known) for name, func in funcs.items()}
+    assert (read["save"].body, read["save"].hidden, read["save"].response) == ({"name": True}, set(), ["name"])
+    assert read["save"].query == {"channel": True, "other": True, "limit": False, "lang": False, "dry": False}
+    assert (read["find"].query, read["find"].body, read["find"].response) == ({"page": True, "size": False}, None, ["name"])
+    assert read["nested"].hidden == {"body", "response"} and read["unknown"].hidden == {"body"}
+
+
+def _sent(call):
+    source = f"const save = (title, price) => {call};\n"
+    return shapes.call_shape(source, source.index("=> ") + 3, "/items", "post" if call.startswith("axios.post") else
+                             "get" if call.startswith("axios") else "")
+
+
+@pytest.mark.parametrize("call, body, query, hidden", [
+    ("fetch('/items', { method: 'POST', body: JSON.stringify({ title, ...(note && { note }) }) })", {"title": True}, None, {"body"}),
+    ("axios.post('/items', { title, price },)", {"title": True, "price": True}, None, set()),
+    ("axios.post('/items', { title }, { headers })", {"title": True}, None, set()),
+    ("axios.post('/items', data)", None, None, {"body"}),
+    ("axios.post('/items', null, { params: { page: 1 } })", None, {"page": True}, set()),
+    ("axios.get('/items', { params: { page, size: 20 } })", None, {"page": True, "size": True}, set()),
+    ("axios.get('/items', { params: { page, ...filters } })", None, {"page": True}, {"query"}),
+    ("axios.get('/items', { params })", None, None, {"query"}),
+    ("axios.get('/items', options)", None, None, {"query", "body"}),
+    ("axios.get('/items',)", None, None, set()),
+    ("fetch('/items?' + parameters)", None, None, {"query"}),
+    ("fetch('/items', { method: 'POST', body: form })", None, None, {"body"}),
+])
+def test_what_a_request_sends_and_what_nobody_can_see(call, body, query, hidden):
+    shape = _sent(call)
+    assert (shape.body, shape.query, shape.hidden) == (body, query, hidden)
 
 
 def test_frontend_bodies_are_read_from_literals_and_typescript_types():
@@ -182,3 +236,27 @@ def test_spec_and_backend_disagreements(tmp_path):
         "GET /items: the spec lists the query parameter `sort`, which the backend does not read",
         "POST /items: the spec lists `colour`, which the backend does not accept",
     ]
+
+
+def test_a_bracket_in_the_words_of_a_page_is_not_code():
+    source = "show(() => { return <p>No orders yet :(</p>; }, { price });\nshow(1);"
+    assert shapes._balanced(source, 4) == source.splitlines()[0][4:-1]
+
+
+@pytest.mark.parametrize("answer, fields", [
+    ("Page[Order]", ["items", "total"]), ("Order", ["price"]), ("List[Order]", ["price"]), ("Optional[Order]", ["price"]),
+    ("Union[Order, Page]", None), ("Order | dict", None)])
+def test_the_model_a_route_answers_with(answer, fields):
+    source = ("class Order(BaseModel):\n    price: int\n\n\nclass Page(BaseModel, Generic[T]):\n    items: List[T]\n    total: int\n\n\n"
+              f"@app.get('/orders')\ndef orders() -> {answer}:\n    return []\n")
+    tree = ast.parse(source)
+    shape = shapes.handler_shape(tree.body[-1], "/orders", shapes.pydantic_models([("app.py", tree)]))
+    assert shape.response == fields and ("response" in shape.hidden) == (fields is None)
+
+
+@pytest.mark.parametrize("address, missing", [("'/find?page=1'", True), ("'/find?page=1&' + more", False), ("`/find?page=1&${more}`", False)])
+def test_a_parameter_is_missing_only_if_the_whole_query_is_written_out(tmp_path, address, missing):
+    backend = BACKEND + "\n\n@app.get('/find')\ndef find(q: str, page: int = 1):\n    return []\n"
+    report = _report(tmp_path, f"export const find = (more) => fetch({address})\n", backend)
+    title = "GET /find: the frontend does not send the query parameter `q`, which the backend requires"
+    assert (title in _titles(report, "wrong_now")) == missing

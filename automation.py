@@ -226,8 +226,9 @@ def generate(model: Optional[app_audit.AppModel], spec: Optional[dict], spec_ori
         suite.files["ui/test_journeys.py"] = template("test_journeys.py")
     else:
         suite.not_written.append(
-            "Journey tests: no journeys file was given (--journeys). A journey is a requirement carried out "
-            "in the page; a person writes the steps.")
+            "Journey tests: " + ("no journeys file was given (--journeys)" if journeys is None else
+                                 "the journeys file has no journey that could be used")
+            + ". A journey is a requirement carried out in the page; a person writes the steps.")
 
     suite.files["README.md"] = _readme(suite, app_name, spec_origin, bool(sign_in_text))
     return suite

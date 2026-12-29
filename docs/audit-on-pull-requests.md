@@ -64,11 +64,19 @@ What it does:
   there are gone too, and that does not mean they are fixed. If the change is intended, for
   example the frontend moved to another repository, a person can merge it: the next baseline
   is made without that part.
-- It fails in the same way when the change takes a finding out of sight instead of repairing it:
-  the same address or the same SQL is still written, now in a constant or another file, and the
-  audit does not see what uses it. The report says where it is still written.
+- It fails in the same way when a finding may only be out of sight, not repaired. That is so when
+  the audit sees less than before of what the finding was about, and there is a trace of it:
+  - the same address or the same SQL still stands in the source, for example in a constant or a
+    script, and the audit does not see what uses it;
+  - the same code now asks for an address or runs a statement that is written somewhere else;
+  - a request no longer shows which fields it sends;
+  - the route still names the table, but none of its questions to the database can be read any
+    more, for example after a change to a library this audit does not know.
+
+  The report says where to look. If it is a repair, a person can merge it.
 - Code that only moved is neither new nor fixed: a file with another name, a statement in
-  another file, an API spec split into several files.
+  another file, an API spec split into several files. If a finding was about two fields and one
+  was repaired, what is left of it is not new either.
 - The other way round it fails too: a file that could not be read before can be read now, and
   something in it is wrong. Nobody can say whether this change added it.
 - The result appears on the run's summary page.
@@ -95,6 +103,17 @@ report gives both numbers, because code the audit no longer understands looks li
 was removed. JavaScript, TypeScript and SQL are read as text: a syntax error in them is not
 noticed, and those two numbers may be the only sign of it. The same goes for a file that was
 moved to a folder the audit does not read, such as `vendor`: its findings count as fixed.
+
+Some repairs end with exit code 3 as well, because the audit cannot see that they are repairs:
+
+- a route that moved to an Express router with an address of its own (`app.use('/shop', router)`);
+  the two parts of the address are not put together, so it looks like another route;
+- a request that now goes through a function of your own that does not show what it sends;
+- data that is now read through a library whose questions to the database the audit cannot read.
+  It reads SQL texts, Prisma, SQLAlchemy and SQLModel.
+
+The other way round, a route or a request that disappeared without leaving a trace counts as
+fixed. A pull request can take a page away on purpose, and the audit cannot tell the difference.
 
 With `--save` in the same command, the new baseline is not written if something that was
 examined before could not be examined now. Otherwise the same gap would pass the next time.

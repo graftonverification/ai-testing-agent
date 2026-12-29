@@ -67,7 +67,7 @@ REQUEST, SOURCE, BROWSER, TEST, CELL, JOURNEY = "request", "source", "browser", 
 _FAULT = {"title": "", "first": "", "last": "", "seen_by": "", "where": "",
           "check": "", "method": "", "path": "",                       # the request that shows it
           "asked_by": "", "relies_on": [],                             # see app_audit.Finding
-          "unread": {}, "layers": [], "unreadable": {},                # what could not be read then, and what was found
+          "unread": {}, "layers": [], "sights": {},                    # what could not be read then, and what was found
           "pages": [], "refused": [], "signed_in": False}              # see browser_audit.Observation.opened_again
 # What a check that is fine says, by the kind of question that was asked of the running system.
 _FINE = {"exists": "{} is there", "refuses_anonymous": "{} refuses a caller who is not signed in",
@@ -109,7 +109,9 @@ def _whole(entry) -> Optional[dict]:
     if not all(type(fault[name]) is type(empty) for name, empty in _FAULT.items()):
         return None
     texts = fault["layers"] + fault["pages"] + fault["refused"] + fault["relies_on"] + list(fault["unread"].values())
-    if not all(isinstance(text, str) for text in texts) or not all(type(n) is int for n in fault["unreadable"].values()):
+    if not all(isinstance(text, str) for text in texts) or not audit_diff.are_sights(fault["sights"]):
+        return None
+    if fault["seen_by"] == SOURCE and not {*fault["relies_on"], *audit_diff.WHOLE} <= fault["sights"].keys():
         return None
     if not all(fault[name] for name in ("title", "first", "last", "seen_by")):
         return None
@@ -192,13 +194,14 @@ def snapshot(run, app_path: str, today: Optional[datetime.date] = None) -> Tuple
     looked_at = {"unread": {file: why for file, why in model.files_skipped.items() if model.matters(file, why)},
                  "layers": [layer for layer, count in model.layers().items() if count]}
     answers = {_test_key(c): c.verdict for c in run.confirmations}
+    now = audit_diff.sights(model, {name for f in run.audit.findings for name in f.relies_on})
     for f in run.audit.findings:
         place = audit_diff.without_line(f.where)
         title = f"{f.title} [{place}]"
         key = _test_key(f) if f.check and f.method and f.path else f"finding: {title}"
         put(key, WRONG if f.group == "wrong_now" else f.group, title,
             REQUEST if answers.get(key) == "confirmed" else SOURCE, place, f, **looked_at,
-            unreadable=audit_diff.hidden_places(model, f.relies_on))
+            sights={name: now[name] for name in (*f.relies_on, *audit_diff.WHOLE)})
     for key, verdict in answers.items():
         if verdict != "confirmed":
             put(key, FINE if verdict == "cleared" else NOT_RUN)
@@ -241,13 +244,17 @@ def _said(fault: dict) -> str:
     return fault["title"][:-len(place)] if fault["title"].endswith(place) else fault["title"]
 
 
-def _moved_from(fault: dict, faults: Dict[str, dict], root: str) -> str:
-    """Which of these remembered faults is this one, from a file that was renamed or whose code went elsewhere."""
-    def plain(f: dict) -> dict:
-        return {"group": "", "title": _said(f), "where": f["where"], "relies_on": f["relies_on"]}
+def _as_finding(fault: dict) -> dict:
+    return {"group": "", "title": _said(fault), "where": fault["where"], "relies_on": fault["relies_on"]}
 
-    return next((key for key, old in faults.items() if fault["seen_by"] == old["seen_by"] == SOURCE
-                 and audit_diff.moved(plain(old), plain(fault), root)), "")
+
+def _moved_from(fault: dict, faults: Dict[str, dict], model) -> str:
+    """Which of these remembered faults is this one: its file was renamed, its code went elsewhere, or a part was repaired."""
+    if fault["seen_by"] != SOURCE:
+        return ""
+    new, old = _as_finding(fault), {key: _as_finding(f) for key, f in faults.items() if f["seen_by"] == SOURCE}
+    now = audit_diff.sights(model, audit_diff.names_of([new]))
+    return next((key for key, f in old.items() if audit_diff.same_fault(f, new, now, model.root)), "")
 
 
 def _still_named(fault: dict, model) -> bool:
@@ -282,13 +289,12 @@ def _source_was_read(fault: dict, audit, read_before: List[str]) -> bool:
         return False
     if fault["asked_by"] and audit_diff.no_longer_asked(audit, [fault["asked_by"]]):
         return False
-    then = audit_diff.View(skipped=fault["unread"], read=read_before, layers=dict.fromkeys(fault["layers"], 1),
-                           unreadable=fault["unreadable"])
+    then = audit_diff.View(skipped=fault["unread"], read=read_before, layers=dict.fromkeys(fault["layers"], 1))
     if any(file == place or (file in model.files_skipped and model.matters(file, why))
            for file, why in audit_diff.newly_unread(model, then).items()):
         return False
-    return not audit_diff.lost_layers(model, then.layers) and not audit_diff.hides_more(
-        model, then.unreadable, fault["relies_on"])
+    now = audit_diff.sights(model, fault["relies_on"])
+    return not audit_diff.lost_layers(model, then.layers) and not audit_diff.perhaps_hidden(fault, fault["sights"], now)
 
 
 def _route_is_gone(key: str, fault: dict, run, read_before: List[str]) -> bool:
@@ -331,7 +337,7 @@ def compare(run, record: dict, wrong: Dict[str, dict], memory: Memory) -> Tuple[
         known = memory.faults.get(key)
         if known is None:
             left = {k: f for k, f in memory.faults.items() if k not in wrong and k not in moved}
-            moved.append(_moved_from(fault, left, run.audit.model.root))
+            moved.append(_moved_from(fault, left, run.audit.model))
             known = left.get(moved[-1])
         faults[key] = {**fault, "first": known["first"] if known else record["date"], "last": record["date"]}
         if known:
