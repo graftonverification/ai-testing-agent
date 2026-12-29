@@ -29,16 +29,17 @@ many of the checks did not run, so a partial run cannot pass for a full one.
 |---|---|
 | 0 | Nothing is wrong in what was checked. The first line of the report says how many checks were not run. |
 | 1 | Something is wrong now. |
-| 2 | The run did not start: a file or an option cannot be used, or an option is empty. |
+| 2 | The run did not start: a file you named cannot be read, the links file has a mistake, or an option is empty. |
 | 3 | Nothing wrong was found, but something you asked for was not carried out. This is not a pass, and the report says so in its first line. |
 
 These lead to exit code 3:
 
-- nothing answered at the address, or the application stopped answering during the run;
+- nothing answered at the address, or only a server in front of the application did (502, 503
+  or 504), or the application stopped answering during the run;
 - a sign-in failed, a test run broke off, or no cell of the permissions table could be tested;
 - a sign-in file, journeys or an API spec was given, and there was no address to use it on;
-- a source file could not be read, or there was none this audit can read, or the journeys file
-  has a mistake;
+- a source file or a test file could not be read, or there was no source this audit can read, or
+  the journeys file has a mistake;
 - the memory file cannot be used, or a fault it knows of was not tested again.
 
 A single check that could not run, for example because a role has no token or writes are not
@@ -188,11 +189,14 @@ looked for it in a way that would have found it again:
 
 | How the fault was seen | What settles it |
 |---|---|
-| A request showed it | The same request was made again and answered as it should be, whatever the source shows by now. Or the route is gone, from the source and from the running system |
-| Only the source showed it | Everything the earlier run could read was read, the source hides no more than it did (such as SQL that is now built elsewhere), and the requirement or rule behind it is still there |
+| A request showed it | The same request was made again and answered as it should be, whatever the source shows by now. Or the route is gone, from the source and from the running system. Or it was a missing route, and nothing asks for it any more |
+| Only the source showed it | Everything the earlier run could read was read, the change did not just hide it (the same SQL or address, now kept in a constant), and the requirement or rule behind it is still there |
 | The browser showed it | Its page was opened again, for the same kind of visitor, and it worked. Or the page is gone |
 | One of your tests failed | That test passed |
 | A permission cell or a journey | It was tried again, and it held |
+
+A fault whose file was renamed, or whose code moved to another file, is still the same fault,
+with the date it was first seen.
 
 Everything else stays on the list, with the date it was last seen, for as many runs as it
 takes. Until then a run is not a pass (exit code 3). If you took a test, a rule, a requirement

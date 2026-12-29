@@ -924,6 +924,47 @@ def _check_tests_option(args):
             sys.exit(2)
 
 
+def _read_given(what, path):
+    """The text of a file named on the command line. A file that cannot be read stops the run: what it asks for
+    would not be checked, and the result would look the same as if it had been."""
+    import app_audit
+
+    try:
+        return app_audit.read_given(path)
+    except (OSError, ValueError) as exc:
+        print(f"❌ Cannot read {what} file: {exc}")
+        sys.exit(2)
+
+
+def _read_requirements(path):
+    import traceability
+
+    requirements = traceability.extract_requirements(_read_given('requirements', path))
+    if not requirements:
+        print("❌ No requirement ids found. A requirement line starts with an id such as REQ-12 or US-7.")
+        sys.exit(2)
+    return requirements
+
+
+def _read_links(path, requirements):
+    """The links a person confirmed, and notes about the others. A file with a mistake in it is refused, because the
+    link next to the mistake may be the one that finds a hole."""
+    import requirement_links
+
+    if requirements is None:
+        print("❌ --links needs --requirements.")
+        sys.exit(2)
+    loaded, problems = requirement_links.load(_read_given('links', path))
+    if problems:
+        print("❌ The links file cannot be used: " + "; ".join(problems))
+        sys.exit(2)
+    links = requirement_links.as_overrides(loaded)
+    waiting, asked = len([x for x in loaded if not x.confirmed]), {r.id for r in requirements}
+    notes = [f"{waiting} proposed link(s) are not confirmed and were not used"] if waiting else []
+    notes += [f"{link} is confirmed there, and the requirements file does not have it" for link in links if link not in asked]
+    return links, notes
+
+
 def cmd_audit(args):
     """Application audit: do the frontend, backend, API spec and database agree?"""
     import app_audit
@@ -932,43 +973,13 @@ def cmd_audit(args):
     if not Path(args.path).is_dir():
         print(f"❌ Not a directory: {args.path}")
         sys.exit(2)
-    requirements = None
-    if args.requirements:
-        import traceability
-
-        try:
-            requirements = traceability.extract_requirements(Path(args.requirements).read_text(encoding='utf-8'))
-        except OSError as exc:
-            print(f"❌ Cannot read requirements file: {exc}")
-            sys.exit(2)
-        if not requirements:
-            print("❌ No requirement ids found. A requirement line starts with an id such as REQ-12 or US-7.")
-            sys.exit(2)
-    links, notes = None, []
-    if args.links:
-        import requirement_links
-
-        if requirements is None:
-            print("❌ --links needs --requirements.")
-            sys.exit(2)
-        try:
-            loaded, notes = requirement_links.load(Path(args.links).read_text(encoding='utf-8'))
-        except OSError as exc:
-            print(f"❌ Cannot read links file: {exc}")
-            sys.exit(2)
-        links = requirement_links.as_overrides(loaded)
-        waiting = len(loaded) - len(links)
-        if waiting:
-            notes.append(f"{waiting} proposed link(s) are not confirmed and were not used")
+    requirements = _read_requirements(args.requirements) if args.requirements else None
+    links, notes = _read_links(args.links, requirements) if args.links else (None, [])
     policy = None
     if args.permissions:
         import permissions
 
-        try:
-            policy = permissions.load(Path(args.permissions).read_text(encoding='utf-8'))
-        except OSError as exc:
-            print(f"❌ Cannot read permissions file: {exc}")
-            sys.exit(2)
+        policy = permissions.load(_read_given('permissions', args.permissions))
     report = app_audit.audit(app_audit.build_model(args.path), requirements, links, notes, policy)
     code, markdown, save = report.exit_code, app_audit.render_markdown(report), args.save
     if args.tests_out:
@@ -985,8 +996,8 @@ def cmd_audit(args):
         if args.baseline:
             # Compare before saving, so --baseline and --save may name the same file.
             try:
-                change = audit_diff.compare(report, audit_diff.load(Path(args.baseline).read_text(encoding='utf-8')))
-            except (OSError, ValueError) as exc:          # a BaselineError, or a file that is not UTF-8 text
+                change = audit_diff.compare(report, audit_diff.load(app_audit.read_given(args.baseline)))
+            except (OSError, ValueError) as exc:          # a BaselineError is a ValueError
                 print(f"❌ Cannot use the baseline: {exc}")
                 sys.exit(2)
             code, markdown = 0 if change.ok else 1 if change.new_faults else 3, audit_diff.render_markdown(change)
@@ -1015,47 +1026,20 @@ def cmd_full_report(args):
         print(f"❌ Not a directory: {args.path}")
         sys.exit(2)
     _check_tests_option(args)
-    requirements = policy = links = trace = validation = browser = None
-    notes, silent = [], ""
-    if args.requirements:
-        import traceability
-
-        try:
-            requirements = traceability.extract_requirements(Path(args.requirements).read_text(encoding='utf-8'))
-        except OSError as exc:
-            print(f"❌ Cannot read requirements file: {exc}")
-            sys.exit(2)
-        if not requirements:
-            print("❌ No requirement ids found. A requirement line starts with an id such as REQ-12 or US-7.")
-            sys.exit(2)
-    if args.links:
-        import requirement_links
-
-        if requirements is None:
-            print("❌ --links needs --requirements.")
-            sys.exit(2)
-        try:
-            loaded, notes = requirement_links.load(Path(args.links).read_text(encoding='utf-8'))
-        except OSError as exc:
-            print(f"❌ Cannot read links file: {exc}")
-            sys.exit(2)
-        links = requirement_links.as_overrides(loaded)
-        if len(loaded) - len(links):
-            notes.append(f"{len(loaded) - len(links)} proposed link(s) are not confirmed and were not used")
+    policy = trace = validation = browser = None
+    silent = ""
+    requirements = _read_requirements(args.requirements) if args.requirements else None
+    links, notes = _read_links(args.links, requirements) if args.links else (None, [])
     if args.permissions:
         import permissions
 
-        try:
-            policy = permissions.load(Path(args.permissions).read_text(encoding='utf-8'))
-        except OSError as exc:
-            print(f"❌ Cannot read permissions file: {exc}")
-            sys.exit(2)
+        policy = permissions.load(_read_given('permissions', args.permissions))
     model = app_audit.build_model(args.path)
     audit_report = app_audit.audit(model, requirements, links, notes, policy)
     if requirements is not None and args.tests:
         import traceability
 
-        trace = traceability.build_report(requirements, traceability.scan_tests(args.tests))
+        trace = traceability.trace(requirements, args.tests)
     if args.tests and args.validate:
         import validation as validation_module
 
@@ -1112,46 +1096,17 @@ def cmd_agent(args):
                        memory=args.memory or "",
                        allow_writes=args.allow_writes, browse=not args.no_browser, validate=args.validate)
     if args.requirements:
-        import traceability
-
-        try:
-            cfg.requirements = traceability.extract_requirements(Path(args.requirements).read_text(encoding='utf-8'))
-        except OSError as exc:
-            print(f"❌ Cannot read requirements file: {exc}")
-            sys.exit(2)
-        if not cfg.requirements:
-            print("❌ No requirement ids found. A requirement line starts with an id such as REQ-12 or US-7.")
-            sys.exit(2)
+        cfg.requirements = _read_requirements(args.requirements)
     if args.links:
-        import requirement_links
-
-        if cfg.requirements is None:
-            print("❌ --links needs --requirements.")
-            sys.exit(2)
-        try:
-            loaded, cfg.link_notes = requirement_links.load(Path(args.links).read_text(encoding='utf-8'))
-        except OSError as exc:
-            print(f"❌ Cannot read links file: {exc}")
-            sys.exit(2)
-        cfg.links = requirement_links.as_overrides(loaded)
-        if len(loaded) - len(cfg.links):
-            cfg.link_notes.append(f"{len(loaded) - len(cfg.links)} proposed link(s) are not confirmed and were not used")
+        cfg.links, cfg.link_notes = _read_links(args.links, cfg.requirements)
     if args.permissions:
         import permissions
 
-        try:
-            cfg.policy = permissions.load(Path(args.permissions).read_text(encoding='utf-8'))
-        except OSError as exc:
-            print(f"❌ Cannot read permissions file: {exc}")
-            sys.exit(2)
+        cfg.policy = permissions.load(_read_given('permissions', args.permissions))
     if args.journeys:
         import journeys
 
-        try:
-            cfg.journeys, cfg.journey_problems = journeys.load(Path(args.journeys).read_text(encoding='utf-8'))
-        except OSError as exc:
-            print(f"❌ Cannot read journeys file: {exc}")
-            sys.exit(2)
+        cfg.journeys, cfg.journey_problems = journeys.load(_read_given('journeys', args.journeys))
     for item in args.header or []:
         name, sep, value = item.partition(":")
         if not sep or not name.strip():
@@ -1161,11 +1116,7 @@ def cmd_agent(args):
     if args.sign_in:
         import sign_in
 
-        try:
-            cfg.sign_in, cfg.sign_in_problems = sign_in.load(Path(args.sign_in).read_text(encoding='utf-8'))
-        except OSError as exc:
-            print(f"❌ Cannot read sign-in file: {exc}")
-            sys.exit(2)
+        cfg.sign_in, cfg.sign_in_problems = sign_in.load(_read_given('sign-in', args.sign_in))
         if not cfg.sign_in:
             print("❌ The sign-in file cannot be used: " + "; ".join(cfg.sign_in_problems))
             sys.exit(2)
@@ -1217,17 +1168,16 @@ def cmd_automate(args):
     if url and not reachable:
         print(f"  Nothing answered at {url}: only what the source and a spec file give will be written.")
     spec, origin = agent.find_spec(args.spec or "", args.path, model, url if reachable else "")
+    if args.spec and spec is None:
+        print(f"❌ The API spec cannot be used: {origin}")
+        sys.exit(2)
     print(f"  API spec: {origin if spec is not None else (origin or 'none found')}")
 
     sign_in_text, headers = "", {}
     if args.sign_in:
         import sign_in
 
-        try:
-            sign_in_text = Path(args.sign_in).read_text(encoding='utf-8')
-        except OSError as exc:
-            print(f"❌ Cannot read sign-in file: {exc}")
-            sys.exit(2)
+        sign_in_text = _read_given('sign-in', args.sign_in)
         roles, problems = sign_in.load(sign_in_text)
         if not roles:
             print("❌ The sign-in file cannot be used: " + "; ".join(problems))
@@ -1241,11 +1191,7 @@ def cmd_automate(args):
     if args.journeys:
         import journeys
 
-        try:
-            journeys_list, problems = journeys.load(Path(args.journeys).read_text(encoding='utf-8'))
-        except OSError as exc:
-            print(f"❌ Cannot read journeys file: {exc}")
-            sys.exit(2)
+        journeys_list, problems = journeys.load(_read_given('journeys', args.journeys))
         for problem in problems:
             print(f"  journeys file: {problem}")
 
@@ -1318,11 +1264,7 @@ def cmd_journey(args):
     import browser_audit
     import journeys
 
-    try:
-        loaded, problems = journeys.load(Path(args.file).read_text(encoding='utf-8'))
-    except OSError as exc:
-        print(f"❌ Cannot read journeys file: {exc}")
-        sys.exit(2)
+    loaded, problems = journeys.load(_read_given('journeys', args.file))
     if not loaded:
         for problem in problems or ["the file has no journeys"]:
             print(f"❌ {problem}")
@@ -1353,7 +1295,6 @@ def cmd_link(args):
     import app_audit
     import model_backend
     import requirement_links
-    import traceability
 
     backend = model_backend.resolve(args.api_key)
     if backend is None:
@@ -1365,14 +1306,7 @@ def cmd_link(args):
     if not Path(args.path).is_dir():
         print(f"❌ Not a directory: {args.path}")
         sys.exit(2)
-    try:
-        requirements = traceability.extract_requirements(Path(args.requirements).read_text(encoding='utf-8'))
-    except OSError as exc:
-        print(f"❌ Cannot read requirements file: {exc}")
-        sys.exit(2)
-    if not requirements:
-        print("❌ No requirement ids found. A requirement line starts with an id such as REQ-12 or US-7.")
-        sys.exit(2)
+    requirements = _read_requirements(args.requirements)
     model = app_audit.build_model(args.path)
     print(f"Asking {backend.describe()} about {len(requirements)} requirement(s). "
           "It is sent each requirement with route and handler names; no source code.")
@@ -1407,11 +1341,7 @@ def cmd_permissions(args):
     if not args.tests:
         print("❌ Say what to do: --init to start a table from the code, or --tests FILE to write tests from one.")
         sys.exit(2)
-    try:
-        policy = permissions.load(Path(args.tests).read_text(encoding='utf-8'))
-    except OSError as exc:
-        print(f"❌ Cannot read permissions file: {exc}")
-        sys.exit(2)
+    policy = permissions.load(_read_given('permissions', args.tests))
     if policy.problems or not policy.rules:
         for problem in policy.problems or ["the file has no rules"]:
             print(f"❌ {problem}")
@@ -1430,23 +1360,15 @@ def cmd_trace(args):
     """Requirement traceability: which requirement does each test check?"""
     import traceability
 
-    try:
-        text = Path(args.requirements).read_text(encoding='utf-8')
-    except OSError as exc:
-        print(f"❌ Cannot read requirements file: {exc}")
-        sys.exit(2)
-    requirements = traceability.extract_requirements(text)
-    if not requirements:
-        print("❌ No requirement ids found. A requirement line starts with an id such as REQ-12 or US-7.")
-        sys.exit(2)
-    report = traceability.build_report(requirements, traceability.scan_tests(args.tests))
+    requirements = _read_requirements(args.requirements)
+    report = traceability.trace(requirements, args.tests)
     markdown = traceability.render_markdown(report)
     if args.output:
         Path(args.output).write_text(markdown, encoding='utf-8')
         print(f"Report → {args.output}")
     else:
         print(markdown)
-    sys.exit(0 if report.ok else 1)
+    sys.exit(1 if not report.ok else 3 if report.unread else 0)
 
 
 def cmd_validate(args):

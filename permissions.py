@@ -162,9 +162,9 @@ def questions(model: app_audit.AppModel, policy: Policy) -> List[str]:
 
 def compare(model: app_audit.AppModel, policy: Policy) -> List[app_audit.Finding]:
     out: List[app_audit.Finding] = []
-    def add(group, title, detail, where, check="", method="", path="", asked_by="", relies_on=""):
+    def add(group, title, detail, where, check="", method="", path="", asked_by="", relies_on=()):
         out.append(app_audit.Finding(group, title, detail, where, check, method, path, asked_by=asked_by,
-                                     relies_on=relies_on))
+                                     relies_on=list(relies_on)))
 
     for problem in policy.problems:
         add("wrong_now", "The permissions file has a mistake", problem, "permissions file")
@@ -185,11 +185,12 @@ def compare(model: app_audit.AppModel, policy: Policy) -> List[app_audit.Finding
                 add("wrong_now", f"{name} must refuse a caller who is not signed in, but the code shows no access check",
                     f"Allowed: {', '.join(rule.allow) or 'nobody'}. No dependency, decorator or middleware on "
                     "this route looks like an access check.", where, check="refuses_anonymous",
-                    method=route.method, path=route.path, asked_by=_question("refuse anonymous", route))
+                    method=route.method, path=route.path, asked_by=_question("refuse anonymous", route),
+                    relies_on=app_audit.rests_on(route))
                 continue
             if ANONYMOUS in rule.allow and seen.signed_in:
                 add("likely", f"{name} is meant to be open to everyone, but the code asks for sign-in",
-                    f"Seen: {', '.join(route.auth_evidence)}.", where)
+                    f"Seen: {', '.join(route.auth_evidence)}.", where, relies_on=app_audit.rests_on(route))
             refused = [r for r in signed_in_roles if r not in rule.allow]
             if refused and ANONYMOUS not in rule.allow:
                 if not seen.role_check:
@@ -197,7 +198,7 @@ def compare(model: app_audit.AppModel, policy: Policy) -> List[app_audit.Finding
                         f"Allowed: {', '.join(rule.allow) or 'nobody'}. The route asks for sign-in "
                         f"({', '.join(route.auth_evidence)}) and nothing on it or in its handler mentions a "
                         "role or permission, so any signed-in user may get through.", where,
-                        asked_by=_question("refuse " + ", ".join(refused), route))
+                        asked_by=_question("refuse " + ", ".join(refused), route), relies_on=app_audit.rests_on(route))
                 else:
                     # Only a role the route itself requires. A role the handler mentions may be
                     # mentioned in order to refuse it.
@@ -205,7 +206,8 @@ def compare(model: app_audit.AppModel, policy: Policy) -> List[app_audit.Finding
                     if wrongly:
                         add("likely", f"{name} must refuse {_join(wrongly)}, but the route requires that role",
                             f"Allowed: {', '.join(rule.allow) or 'nobody'}. Seen: {', '.join(route.auth_evidence)}.", where,
-                            asked_by=_question("refuse " + ", ".join(wrongly), route))
+                            asked_by=_question("refuse " + ", ".join(wrongly), route),
+                            relies_on=app_audit.rests_on(route))
             if rule.own:
                 gap = app_audit.ownership_gap(route, model.tables)
                 if gap is not None:
@@ -213,10 +215,11 @@ def compare(model: app_audit.AppModel, policy: Policy) -> List[app_audit.Finding
                     add("wrong_now", f"{name} is limited to the owner's rows, but the code does not check who owns the row",
                         f"`{table.name}` has an owner column (`{owner}`), and nothing this handler runs compares it or filters on it.",
                         f"{access.file}:{access.line}", check="owner_only", method=route.method, path=route.path,
-                        asked_by=_question("own rows only", route), relies_on="statements")
+                        asked_by=_question("own rows only", route), relies_on=app_audit.rests_on(route, access))
                 elif route.data is None or not route.data.accesses:
                     add("unclear", f"{name} is limited to the owner's rows, and the handler's data access could not be read",
-                        "The ownership check could not be looked for.", where, asked_by=_question("own rows only", route))
+                        "The ownership check could not be looked for.", where, asked_by=_question("own rows only", route),
+                        relies_on=app_audit.rests_on(route))
     missing = [r for i, r in enumerate(model.routes) if i not in ruled
                and not app_audit.OPERATIONAL.match(app_audit.normalize_path(r.path))]
     if missing and policy.rules:

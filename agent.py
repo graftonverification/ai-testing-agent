@@ -188,14 +188,14 @@ def check_environment(url: str, authorization: str = "") -> bool:
 
 
 def _reachable(url: str) -> Optional[str]:
-    """None if anything answers at the address, else why not. Any answer counts, even an error."""
+    """None if the application answers at the address, else why not. Any answer of its own counts, even an error."""
     import requests
 
     try:
-        requests.get(url, timeout=10, allow_redirects=False)
+        status = requests.get(url, timeout=10, allow_redirects=False).status_code
     except requests.exceptions.RequestException as exc:
         return f"{type(exc).__name__}"
-    return None
+    return f"status {status}, from a server in front of it" if status in (502, 503, 504) else None
 
 
 # ── Confirming findings with tests ────────────────────────────────────────────
@@ -503,7 +503,7 @@ def run(cfg: Config, workdir: Optional[Path] = None, today: Optional[datetime.da
             holder = Path(workdir) if workdir else Path(tempfile.mkdtemp(prefix="ata-agent-"))
             holder.mkdir(parents=True, exist_ok=True)
             # A hole seen in an earlier run is asked about again, whatever the source shows by now.
-            seen_before = agent_memory.to_ask_again(memory, base.findings) if memory is not None else []
+            seen_before = agent_memory.to_ask_again(memory, base.findings, model) if memory is not None else []
             run_.tests_text, run_.confirmations, run_.untestable, broke = confirm(
                 base.findings + seen_before, cfg.url, cfg.allow_writes, holder, cfg.test_timeout, run_.bodies, signed_env)
             by = {(c.method, c.path, c.check): c for c in run_.confirmations}
@@ -597,7 +597,7 @@ def run(cfg: Config, workdir: Optional[Path] = None, today: Optional[datetime.da
     elif cfg.tests:
         import traceability
 
-        trace = traceability.build_report(cfg.requirements, traceability.scan_tests(cfg.tests))
+        trace = traceability.trace(cfg.requirements, cfg.tests)
         steps.append(Step("Line existing tests up with requirements", "done",
                           f"{len(trace.uncovered)} requirement(s) have no test"))
     if cfg.validate and not cfg.tests:
@@ -656,6 +656,9 @@ def run(cfg: Config, workdir: Optional[Path] = None, today: Optional[datetime.da
     report.not_done += [f"{s.name}: {s.detail}" for s in steps if (s.status == "failed" and s.name in ASKED_FOR)
                         or (s.status == "not run" and given.get(s.name) and s.detail != SILENT)]
     report.not_done += [f"Carry out journeys: {problem}" for problem in cfg.journey_problems]
+    if cfg.spec and spec is not None and not cfg.url:
+        report.not_done.append("Find request bodies: the API spec was read, and no request was sent with it, because no "
+                               "address of a test environment was given (--url)")
 
     run_.report = report
     run_.audit = settled

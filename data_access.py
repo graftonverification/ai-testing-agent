@@ -14,9 +14,11 @@ reported as "not examined", never as "clean".
 from __future__ import annotations
 
 import ast
+import functools
+import hashlib
 import re
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Optional, Set, Tuple
+from typing import Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
 MAX_DEPTH = 4
 GUARD = "(a call that looks like a permission check)"
@@ -60,6 +62,7 @@ class DataAccess:
     from_parameter: bool = False                       # one of them is a parameter of the function
     sql: bool = True                                   # False for ORM calls
     single_table: bool = True
+    statement: str = ""                                # mark() of the SQL text, "" for ORM calls
 
 
 @dataclass
@@ -70,12 +73,22 @@ class HandlerData:
     # A column that is only selected or assigned has not been checked.
     checked: Set[str] = field(default_factory=set)
     functions_followed: int = 0
-    # Places, as (file, line), where the database is asked something this reader could not follow:
-    # the statement is kept elsewhere, or two functions of the project share the name that is called.
+    # Places, as (file, line), where the database is asked something this reader could not follow: the
+    # statement is kept elsewhere, two functions share the name that is called, or it is too many calls away.
     unreadable: Set[Tuple[str, int]] = field(default_factory=set)
 
 
 # ── SQL text ──────────────────────────────────────────────────────────────────
+
+
+def mark(text: str) -> str:
+    """A short name for one statement, the same however it is spaced and with or without its last `;`."""
+    even = " ".join(text.split()).rstrip("; ")
+    return "sql " + hashlib.sha256(even.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def is_sql(text: str) -> bool:
+    return bool(_IS_SQL_ANY_CASE.match(text))
 
 
 def _compared(clause: str) -> List[str]:
@@ -154,6 +167,28 @@ def _sql_text(node: ast.AST, any_case: bool = False) -> Optional[Tuple[str, bool
     return None
 
 
+def texts(tree: ast.AST, without: Iterable[ast.AST] = ()) -> Iterator[str]:
+    """Every text in Python source, with {} where a value is inserted. A statement put together from
+    several pieces is one text, the same one that is read when a handler runs it."""
+    stack, left_out = [tree], {id(node) for node in without}
+    while stack:
+        node = stack.pop()
+        sql = _sql_text(node, any_case=True)
+        if id(node) in left_out:
+            continue
+        if sql is not None:
+            yield sql[0]
+            stack += sql[2]
+        elif isinstance(node, ast.JoinedStr):
+            yield "".join(part.value if isinstance(part, ast.Constant) else "{}" for part in node.values)
+            stack += [part for part in node.values if not isinstance(part, ast.Constant)]
+        elif isinstance(node, ast.Constant):
+            if isinstance(node.value, str):
+                yield node.value
+        else:
+            stack.extend(ast.iter_child_nodes(node))
+
+
 # ── Following a handler ───────────────────────────────────────────────────────
 
 
@@ -165,12 +200,35 @@ def _last(node: ast.AST) -> str:
     return ""
 
 
-FunctionIndex = Dict[str, List[Tuple[str, ast.AST]]]
+class FunctionIndex(Dict[str, List[Tuple[str, ast.AST]]]):
+    """Every function and method in the project, by name."""
+
+    @functools.cached_property
+    def asking(self) -> Set[str]:
+        """The names of functions that ask the database something, themselves or through one they call."""
+        callers: Dict[str, Set[str]] = {}
+        found: List[str] = []
+        for name, functions in self.items():
+            for _, func in functions:
+                variables = _model_variables(func)
+                for node in ast.walk(func):
+                    if _sql_text(node) is not None or (isinstance(node, ast.Call) and (
+                            _runs_statement(node) or _orm_accesses(node, "", variables)
+                            or (isinstance(node.func, ast.Name) and node.func.id in _BUILDS_STATEMENT))):
+                        found.append(name)
+                    elif isinstance(node, ast.Call):
+                        callers.setdefault(_last(node.func), set()).add(name)
+        asking: Set[str] = set()
+        while found:
+            name = found.pop()
+            if name not in asking:
+                asking.add(name)
+                found += callers.get(name, ())
+        return asking
 
 
 def index_functions(trees: Iterable[Tuple[str, ast.AST]]) -> FunctionIndex:
-    """Every function and method in the project, by name."""
-    index: FunctionIndex = {}
+    index = FunctionIndex()
     for file, tree in trees:
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -222,14 +280,37 @@ def _orm_accesses(call: ast.Call, file: str, variables: Optional[Dict[str, str]]
     return out
 
 
-def _statement_is_here(node: ast.AST, assigned: Dict[str, ast.AST]) -> bool:
-    """True when the statement a call runs can be read in this function: its text, or an ORM query."""
-    for _ in range(4):
-        if not (isinstance(node, ast.Name) and node.id in assigned):
-            break
-        node = assigned[node.id]                             # query = "SELECT ..."; db.execute(query)
-    return any(_sql_text(part, any_case=True) is not None
-               or (isinstance(part, ast.Call) and _last(part.func) in _BUILDS_STATEMENT) for part in ast.walk(node))
+def _runs_statement(call: ast.Call) -> bool:
+    """True for db.execute(...) and conn.fetch(...). A fetch(...) that is called on nothing may be anything."""
+    name = _last(call.func)
+    return name in _RUNS_STATEMENT or (name in ("fetch", "raw") and isinstance(call.func, ast.Attribute))
+
+
+def _looks_up_a_key(call: ast.Call) -> bool:
+    """True for session.get("user_id"): a value kept under a fixed name, not a row of the database."""
+    return (_last(call.func) in ("get", "pop", "setdefault") and bool(call.args)
+            and isinstance(call.args[0], ast.Constant) and isinstance(call.args[0].value, str))
+
+
+def _statement_is_here(node: ast.AST, assigned: Dict[str, List[ast.AST]], index: FunctionIndex) -> bool:
+    """True when the statement a call runs can be read: its text, an ORM query, or a function of the
+    project that makes it, which is followed like any other."""
+    look, seen = [node], set()
+    while look:
+        node = look.pop()
+        for part in ast.walk(node):
+            name = _last(part.func) if isinstance(part, ast.Call) else ""
+            if (_sql_text(part, any_case=True) is not None or name in _BUILDS_STATEMENT
+                    or (name in index.asking and len(index[name]) == 1)):
+                return True
+        if isinstance(node, ast.Call) and _last(node.func) == "text":
+            look += node.args                                # db.execute(text(query))
+        while isinstance(node, (ast.Call, ast.Attribute)):   # query.where(...).limit(5) starts from query
+            node = node.func if isinstance(node, ast.Call) else node.value
+        if isinstance(node, ast.Name) and node.id not in seen:
+            seen.add(node.id)                                # query = select(Item); query = query.where(...)
+            look += assigned.get(node.id, [])
+    return False
 
 
 def _walk_own(func: ast.AST):
@@ -247,7 +328,11 @@ def handler_data(func: ast.AST, file: str, index: FunctionIndex) -> HandlerData:
     seen: Set[int] = set()
 
     def visit(node: ast.AST, where: str, depth: int) -> None:
-        if id(node) in seen or depth > MAX_DEPTH:
+        if id(node) in seen:
+            return
+        if depth > MAX_DEPTH:
+            if getattr(node, "name", "") in index.asking:
+                data.unreadable.add((where, node.lineno))
             return
         seen.add(id(node))
         data.functions_followed += 1
@@ -262,12 +347,16 @@ def handler_data(func: ast.AST, file: str, index: FunctionIndex) -> HandlerData:
             for access in found:
                 access.inserted = names
                 access.from_parameter = bool(params & set(names))
+                access.statement = mark(sql[0])
                 data.names.update(access.filters)
                 data.checked.update(access.filters)
             data.accesses.extend(found)
         nodes = sorted(_walk_own(node), key=lambda n: (getattr(n, "lineno", 0), getattr(n, "col_offset", 0)))
-        assigned = {n.targets[0].id: n.value for n in nodes
-                    if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)}
+        assigned: Dict[str, List[ast.AST]] = {}
+        for n in nodes:
+            target = n.targets[0] if isinstance(n, ast.Assign) and len(n.targets) == 1 else getattr(n, "target", None)
+            if isinstance(target, ast.Name) and isinstance(n, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and n.value:
+                assigned.setdefault(target.id, []).append(n.value)
         for child in nodes:
             if isinstance(child, ast.Name):
                 data.names.add(child.id)
@@ -300,7 +389,7 @@ def handler_data(func: ast.AST, file: str, index: FunctionIndex) -> HandlerData:
                     for sub in ast.walk(child.args[0]):
                         consumed.add(id(sub))
                     record(direct, child.lineno)
-                elif _last(child.func) in _RUNS_STATEMENT and not _statement_is_here(child.args[0], assigned):
+                elif _runs_statement(child) and not _statement_is_here(child.args[0], assigned, index):
                     data.unreadable.add((where, child.lineno))
             if isinstance(child, (ast.Constant, ast.JoinedStr, ast.BinOp, ast.Call)) and id(child) not in consumed:
                 sql = _sql_text(child)
@@ -321,7 +410,7 @@ def handler_data(func: ast.AST, file: str, index: FunctionIndex) -> HandlerData:
                 # Follow a call only when the project defines exactly one function of that name.
                 if len(targets) == 1 and targets[0][1] is not node:
                     visit(targets[0][1], targets[0][0], depth + 1)
-                elif len(targets) > 1:
+                elif len(targets) > 1 and name in index.asking and not _looks_up_a_key(child):
                     data.unreadable.add((where, child.lineno))
 
     visit(func, file, 0)

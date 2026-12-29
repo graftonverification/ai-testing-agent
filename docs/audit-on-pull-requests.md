@@ -64,6 +64,11 @@ What it does:
   there are gone too, and that does not mean they are fixed. If the change is intended, for
   example the frontend moved to another repository, a person can merge it: the next baseline
   is made without that part.
+- It fails in the same way when the change takes a finding out of sight instead of repairing it:
+  the same address or the same SQL is still written, now in a constant or another file, and the
+  audit does not see what uses it. The report says where it is still written.
+- Code that only moved is neither new nor fixed: a file with another name, a statement in
+  another file, an API spec split into several files.
 - The other way round it fails too: a file that could not be read before can be read now, and
   something in it is wrong. Nobody can say whether this change added it.
 - The result appears on the run's summary page.
@@ -88,7 +93,8 @@ What the audit could not read before the change either is named in the report an
 fail it. When fewer routes, calls, spec operations or tables were found than before, the
 report gives both numbers, because code the audit no longer understands looks like code that
 was removed. JavaScript, TypeScript and SQL are read as text: a syntax error in them is not
-noticed, and those two numbers may be the only sign of it.
+noticed, and those two numbers may be the only sign of it. The same goes for a file that was
+moved to a folder the audit does not read, such as `vendor`: its findings count as fixed.
 
 With `--save` in the same command, the new baseline is not written if something that was
 examined before could not be examined now. Otherwise the same gap would pass the next time.

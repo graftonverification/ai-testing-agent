@@ -176,8 +176,8 @@ OPEN_TO_ALL = "roles: [user]\nrules:\n  - {route: GET /about, allow: [anonymous,
 
 def test_an_application_that_goes_down_during_the_run_is_not_a_pass(tmp_path, answers, monkeypatch):
     table = permissions.load(OPEN_TO_ALL)
-    behind_a_gateway = agent.run(agent.Config(path=_clean(tmp_path), url=answers(503), browse=False, policy=table))
     monkeypatch.setattr(agent, "_reachable", lambda url: "")         # it answered this one, and then no more
+    behind_a_gateway = agent.run(agent.Config(path=_clean(tmp_path), url=answers(503), browse=False, policy=table))
     gone = agent.run(agent.Config(path=str(tmp_path / "clean"), url="http://127.0.0.1:9", browse=False, policy=table))
     for run in (behind_a_gateway, gone):
         assert run.report.not_done == ["Try the permissions table: 1 of 2 tests got no answer from the application"]

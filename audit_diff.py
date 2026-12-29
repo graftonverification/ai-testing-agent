@@ -10,12 +10,15 @@ change add a problem, or fix one?
 
 A finding is the same finding when its group, its title and its file are the same. The line
 number is left out, so code moving up or down a file does not make an old finding look new.
+Nor does a new place: a file that was renamed, or the same statement, route or request in
+another file.
 
 A finding that is gone is only called fixed when this audit looked for it again. It did not when
 
 - a file could not be read, or a whole layer was not found;
 - the requirements, the links or the permissions table were not given, or no longer ask for it;
-- the source now hides more than before: an address or an SQL statement moved into a variable.
+- the source now hides more than before: an address or an SQL statement moved into a variable,
+  or what a request sends is no longer spelled out. The audit then says where it is still written.
 """
 
 from __future__ import annotations
@@ -25,7 +28,7 @@ import os
 import re
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 import app_audit
 
@@ -37,7 +40,8 @@ _INPUTS = {"requirements": "No requirements were given (--requirements). The ear
            "links": "No links file was given (--links). The earlier audit had one.",
            "permissions": "No permissions table was given (--permissions). The earlier audit had one."}
 _HIDDEN = {"requests": "{} more frontend request(s) whose address is not written in the source.",
-           "statements": "{} more place(s) in the backend where the database statement could not be followed."}
+           "statements": "{} more place(s) in the backend where the database statement could not be followed.",
+           "routes": "{} more backend route(s) whose address is not written where the route is declared."}
 
 
 def without_line(where: str) -> str:
@@ -63,7 +67,16 @@ def _counted(title: str) -> Tuple[int, str]:
 
 
 def _as_dict(finding) -> dict:
-    return {name: getattr(finding, name, "") for name in _FIELDS}
+    return {**{name: getattr(finding, name, "") for name in _FIELDS}, "relies_on": list(getattr(finding, "relies_on", []))}
+
+
+def moved(old: dict, new: dict, root: str) -> bool:
+    """Whether two findings that say the same, of two files, are one: the first file is gone (renamed), or
+    both are about the same statement, route or request."""
+    if (old["group"], old["title"]) != (new["group"], new["title"]):
+        return False
+    about, file = [[name for name in f["relies_on"] if " " in name] for f in (old, new)], without_line(old["where"])
+    return about[0] == about[1] != [] or (file != "" and not os.path.lexists(os.path.join(root, file)))
 
 
 # ── What an audit looked at ───────────────────────────────────────────────────
@@ -75,14 +88,15 @@ class View:
     skipped: Dict[str, str] = field(default_factory=dict)     # path → why it could not be read
     read: List[str] = field(default_factory=list)             # every file that was read
     layers: Dict[str, int] = field(default_factory=dict)      # layer → how much of it was found
-    unreadable: Dict[str, int] = field(default_factory=dict)  # see app_audit.AppModel.unreadable
+    unreadable: Dict[str, int] = field(default_factory=dict)  # what the source hid, see hidden_places
     inputs: List[str] = field(default_factory=list)           # which of requirements, links, permissions
     asked: List[str] = field(default_factory=list)            # the questions they asked
 
 
 def view_of(report) -> View:
     model = report.model
-    return View(dict(model.files_skipped), list(model.names_read), model.layers(), dict(model.unreadable),
+    names = [*model.unreadable, *sorted({name for f in report.findings for name in f.relies_on})]
+    return View(dict(model.files_skipped), list(model.names_read), model.layers(), hidden_places(model, names),
                 list(report.inputs), list(dict.fromkeys(report.asked)))
 
 
@@ -171,9 +185,29 @@ def no_longer_asked(report, questions: Sequence[str]) -> List[str]:
     return [q for q in questions if any(p not in asked and open_still(*p) for p in question_parts(q))]
 
 
-def hides_more(model, before: Dict[str, int]) -> Dict[str, int]:
-    """Kind → how many more requests or statements than before the source does not show."""
-    return {kind: count - before.get(kind, 0) for kind, count in model.unreadable.items() if count > before.get(kind, 0)}
+def hidden_places(model, names: Iterable[str]) -> Dict[str, int]:
+    """In how many places the source hides each of these (see app_audit.Finding.relies_on). None: left out."""
+    places = {name: model.unreadable[name] if name in model.unreadable else len(model.out_of_sight(name)) for name in names}
+    return {name: count for name, count in places.items() if count}
+
+
+def hides_more(model, before: Dict[str, int], names: Iterable[str]) -> Dict[str, int]:
+    """Those of what a finding relies on that the source hides in more places than before → how many more."""
+    return {name: count - before.get(name, 0) for name, count in hidden_places(model, names).items()
+            if count > before.get(name, 0)}
+
+
+def _hidden_line(model, name: str, more: int) -> str:
+    if name in _HIDDEN:
+        return _HIDDEN[name].format(more)
+    files = " and ".join(app_audit.named([f"`{file}`" for file in dict.fromkeys(model.out_of_sight(name))], 3))
+    kind, _, what = name.partition(" ")
+    if kind == "sql":
+        return f"A database statement is still written in {files}, and this audit did not see what runs it."
+    if kind in ("route", "call"):
+        return f"`{what.partition(' ')[2]}` is still written in {files}, and this audit did not see what it is used for."
+    part, _, route = what.partition(" ")
+    return f"The {part} of {route} is not spelled out in {files}, so it could not be compared."
 
 
 # ── The baseline file ─────────────────────────────────────────────────────────
@@ -209,7 +243,10 @@ def load(text: str) -> Baseline:
     for item in data["findings"]:
         if not (isinstance(item, dict) and isinstance(item.get("group"), str) and isinstance(item.get("title"), str)):
             raise BaselineError("the baseline has a finding with no group or title")
-        findings.append({name: str(item.get(name, "")) for name in _FIELDS})
+        relies_on = item.get("relies_on", [])
+        if not (isinstance(relies_on, list) and all(isinstance(name, str) for name in relies_on)):
+            raise BaselineError("the baseline does not say what a finding was seen by")
+        findings.append({**{name: str(item.get(name, "")) for name in _FIELDS}, "relies_on": relies_on})
     view = view_from(data)
     if view is None or any(q.count(": ") < 2 for q in view.asked + [f["asked_by"] for f in findings if f["asked_by"]]):
         raise BaselineError("the baseline does not say what it could not read")
@@ -272,6 +309,11 @@ def compare(report, baseline: Baseline) -> Change:
             missing.remove(same)          # the same finding twice in a file counts twice
             unchanged[finding["group"]] += 1
     for finding in unmatched:
+        same = next((f for f in missing if moved(f, finding, model.root)), None)
+        if same is not None:
+            missing.remove(same)
+            unchanged[finding["group"]] += 1
+            continue
         count, about = _counted(finding["title"])
         same = next((f for f in missing if count and _counted(f["title"])[0] and _counted(f["title"])[1] == about
                      and f["group"] == finding["group"]), None)
@@ -297,21 +339,20 @@ def compare(report, baseline: Baseline) -> Change:
     # When a whole file of questions is missing, one line says so. Otherwise each question is named.
     dropped = no_longer_asked(report, [q for q in before.asked if (
         "permissions" if q.startswith("permissions table: ") else "requirements") in report.inputs])
-    hidden, relied_on = hides_more(model, before.unreadable), set()
+    hidden: Dict[str, int] = {}
     still = {_fault(f) for f in current} - {None}
     for finding in missing:
         if _fault(finding) in still:
             continue                      # two findings said it before, and one still does
-        if finding["relies_on"] in hidden:
-            relied_on.add(finding["relies_on"])
-        lost = everywhere or finding["relies_on"] in hidden or (
-            finding["asked_by"] and no_longer_asked(report, [finding["asked_by"]]))
+        more = hides_more(model, before.unreadable, finding["relies_on"])
+        hidden.update(more)
+        lost = everywhere or more or (finding["asked_by"] and no_longer_asked(report, [finding["asked_by"]]))
         (change.gone if lost else change.fixed).append(finding)
     change.not_examined = everywhere
     change.not_examined += [f"{question}. This was asked before, and not this time." for question in dropped[:10]]
     if len(dropped) > 10:
         change.not_examined.append(f"{len(dropped) - 10} more question(s) that were asked before, and not this time.")
-    change.not_examined += [_HIDDEN[kind].format(hidden[kind]) for kind in hidden if kind in relied_on and kind in _HIDDEN]
+    change.not_examined += list(dict.fromkeys(_hidden_line(model, name, more) for name, more in hidden.items()))
     change.never_examined = [f"`{path}` ({why})" for path, why in model.files_skipped.items() if path not in unread]
     found = model.layers()
     change.fewer = [f"{layer}: {count} before, {found[layer]} now" for layer, count in before.layers.items()

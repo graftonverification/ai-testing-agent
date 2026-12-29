@@ -122,9 +122,9 @@ def check(model: app_audit.AppModel, requirements: list, links: Optional[dict] =
     result = RequirementsResult(total=len(requirements))
     known = {r.id for r in requirements}
     by_handler = _handler_references(model)
-    def add(group, title, detail, where, check="", method="", path="", requirement="", asked_by="", relies_on=""):
+    def add(group, title, detail, where, check="", method="", path="", requirement="", asked_by="", relies_on=()):
         result.findings.append(app_audit.Finding(group, title, detail, where, check, method, path, requirement,
-                                                 asked_by, relies_on))
+                                                 asked_by, list(relies_on)))
 
     def ask(req, what: str, thing: str) -> str:
         question = f"{req.id}: {what}: {thing}"
@@ -193,7 +193,8 @@ def check(model: app_audit.AppModel, requirements: list, links: Optional[dict] =
                     add("wrong_now", f"{req.id} requires sign-in, but {route.method} {route.path} shows no access check",
                         f"\u201c{text[:140]}\u201d No dependency, decorator or middleware on this route looks like "
                         "an access check.", app_audit._where(route), check="refuses_anonymous",
-                        method=route.method, path=route.path, requirement=req.id, asked_by=question)
+                        method=route.method, path=route.path, requirement=req.id, asked_by=question,
+                        relies_on=app_audit.rests_on(route))
                     result.supersedes.add(f"{route.method} {route.path} changes data and shows no access check")
         if routes and ("ownership" in wanted or OWN.search(text)):
             checked.append("ownership")
@@ -207,7 +208,7 @@ def check(model: app_audit.AppModel, requirements: list, links: Optional[dict] =
                         f"\u201c{text[:140]}\u201d `{table.name}` has an owner column (`{owner}`), and nothing this "
                         "handler runs compares it or filters on it.", f"{access.file}:{access.line}",
                         check="owner_only", method=route.method, path=route.path, requirement=req.id,
-                        asked_by=question, relies_on="statements")
+                        asked_by=question, relies_on=app_audit.rests_on(route, access))
                     result.supersedes.add(app_audit.ownership_title(route, table, access))
                 elif route.data is None or not route.data.accesses:
                     checked[-1] = "ownership (could not be read)"
@@ -221,7 +222,7 @@ def check(model: app_audit.AppModel, requirements: list, links: Optional[dict] =
                     add("likely", f"{req.id} limits {route.method} {route.path} to administrators, but no role check is visible",
                         f"\u201c{text[:140]}\u201d Nothing on the route or in its handler mentions an admin, role or "
                         "permission. Any signed-in user may be able to call it.", app_audit._where(route),
-                        asked_by=question)
+                        asked_by=question, relies_on=app_audit.rests_on(route))
         named = {c[len("unique:"):].lower() for c in wanted if c.startswith("unique:")}
         if (UNIQUE.search(text) or named) and model.tables:
             for table in model.tables:

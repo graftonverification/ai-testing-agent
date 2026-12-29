@@ -10,7 +10,8 @@ Stage 4 of docs/ROADMAP.md, third step. Three readers produce the same small rec
 
 A shape is recorded only when the source states it. A body passed as a variable, a model
 this reader cannot resolve, or a spread (`...rest`) is left unknown, and unknown shapes are
-never compared.
+never compared. `Shape.hidden` names what is sent or given without being spelled out, so that a
+later audit can tell "nothing is sent" from "nobody can see what is sent".
 """
 
 from __future__ import annotations
@@ -18,7 +19,9 @@ from __future__ import annotations
 import ast
 import re
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Optional, Tuple
+from pathlib import Path
+from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
+from urllib.parse import unquote
 
 _SIMPLE_TYPES = {"int", "str", "float", "bool", "date", "datetime", "UUID", "Decimal"}
 _WRAPPERS = {"Optional", "List", "list", "Sequence", "Union", "Annotated"}
@@ -33,6 +36,7 @@ class Shape:
     response: Optional[List[str]] = None
     source: str = ""                 # what the shape was read from, for the report
     body_type: str = ""              # frontend: the TypeScript type of the body, until resolved
+    hidden: Set[str] = field(default_factory=set)    # which of body, query and response are there and not all read
 
 
 # ── Backend: FastAPI and Pydantic ─────────────────────────────────────────────
@@ -108,8 +112,11 @@ def pydantic_models(trees: Iterable[Tuple[str, ast.AST]]) -> Dict[str, Dict[str,
     return models
 
 
-def handler_shape(func: ast.AST, path: str, models: Dict[str, Dict[str, bool]]) -> Optional[Shape]:
-    """The shape a FastAPI handler declares, or None when it is not a FastAPI handler."""
+def handler_shape(func: ast.AST, path: str, models: Dict[str, Dict[str, bool]],
+                  dependencies: Iterable[str] = ()) -> Optional[Shape]:
+    """The shape a FastAPI handler declares, or None when it is not a FastAPI handler.
+
+    `dependencies` are the type aliases that stand for one: CurrentUser = Annotated[User, Depends(...)]."""
     decorator = None
     for d in getattr(func, "decorator_list", []):
         if isinstance(d, ast.Call) and isinstance(d.func, ast.Attribute) and d.func.attr in (
@@ -142,9 +149,11 @@ def handler_shape(func: ast.AST, path: str, models: Dict[str, Dict[str, bool]]) 
                 shape.source = model
             else:
                 shape.body_open = True  # two body models are nested under their names; not modelled
+                shape.hidden.add("body")
             continue
         if default_call == "Body" or any(n in ("dict", "Dict", "Any") for n in names):
             shape.body_open = True
+            shape.hidden.add("body")
             continue
         if not names or all(n in _SIMPLE_TYPES or n in _WRAPPERS or n == "None" for n in names):
             required = default is None or (
@@ -152,46 +161,89 @@ def handler_shape(func: ast.AST, path: str, models: Dict[str, Dict[str, bool]]) 
                     isinstance(default.args[0], ast.Constant) and default.args[0].value is Ellipsis))
                 and not any(k.arg == "default" for k in default.keywords))
             query[arg.arg] = required
+        elif not set(names) & set(dependencies):
+            shape.hidden.add("body")     # a type this project does not define, which may be a body
     shape.query = query
     if takes_raw_request:
         shape.body_open = True   # the handler can read anything from the raw request
         shape.query = None
+        shape.hidden |= {"body", "query"}
     for kw in decorator.keywords:
         if kw.arg == "response_model":
             model = next((n for n in _inner_names(kw.value) if n in models), None)
             if model is not None:
                 shape.response = sorted(models[model])
+    if shape.response is None:
+        shape.hidden.add("response")
     return shape
 
 
 # ── API spec ──────────────────────────────────────────────────────────────────
 
 
-def _deref(node, spec, depth: int = 0):
-    while isinstance(node, dict) and "$ref" in node and depth < 10:
-        target = spec
-        for part in str(node["$ref"]).lstrip("#/").split("/"):
-            target = target.get(part) if isinstance(target, dict) else None
-        node, depth = target, depth + 1
-    return node if isinstance(node, dict) else None
+@dataclass
+class SpecFile:
+    """One file of an API spec, and how to find what it points at.
+
+    A long spec is often split up: {"$ref": "schemas/Order.yaml"} stands for what that file holds,
+    and "../openapi.yaml#/components/schemas/Order" for one place in it. An address in a file is
+    meant as seen from that file. Many specs write "#/components/schemas/Order" in every file and
+    mean the main one, so that is tried when the file itself has no such place."""
+    data: object
+    path: Optional[Path] = None
+    # What another file of the application holds. Raises when it cannot be read.
+    read: Optional[Callable[[Path], object]] = None
+    lost: Set[str] = field(default_factory=set)      # what was pointed at and could not be found, in any of the files
+    main: Optional["SpecFile"] = None
+
+    def _at(self, place: str) -> Optional[dict]:
+        node = self.data
+        for part in place.strip("/").split("/") if place.strip("/") else []:
+            part = unquote(part).replace("~1", "/").replace("~0", "~")
+            node = node.get(part) if isinstance(node, dict) else None
+        return node if isinstance(node, dict) else None
+
+    def follow(self, node: object) -> Tuple[Optional[dict], "SpecFile"]:
+        """What a part of the spec stands for, and the file that says so. None when that cannot be read."""
+        spec = self
+        for _ in range(10):
+            if not isinstance(node, dict) or not isinstance(node.get("$ref"), str):
+                return (node if isinstance(node, dict) else None), spec
+            address = node["$ref"]
+            file, _, place = address.partition("#")
+            if "://" in file:                        # on another server, which is not asked
+                break
+            if file:
+                try:
+                    path = (spec.path.parent / unquote(file)).resolve()          # type: ignore[union-attr]
+                    spec = SpecFile(spec.read(path), path, spec.read, spec.lost, spec.main or spec)  # type: ignore[misc]
+                except Exception:  # noqa: BLE001 - missing, broken, empty or outside the application
+                    spec.lost.add(address)
+                    return None, spec
+            node = spec._at(place)
+            if node is None and not file and spec.main is not None:
+                spec, node = spec.main, spec.main._at(place)
+            if node is None:
+                break
+        spec.lost.add(address)
+        return None, spec
 
 
-def _schema_fields(schema, spec) -> Optional[Dict[str, bool]]:
-    schema = _deref(schema, spec)
-    if schema is None:
+def _schema_fields(schema: object, spec: SpecFile, depth: int = 0) -> Optional[Dict[str, bool]]:
+    schema, spec = spec.follow(schema)
+    if schema is None or depth > 10:
         return None
     if schema.get("type") == "array":
-        return _schema_fields(schema.get("items"), spec)
-    fields: Dict[str, bool] = {}
-    found = False
-    for part in [schema] + [p for p in schema.get("allOf", []) if isinstance(p, dict)]:
-        part = _deref(part, spec)
-        if part and isinstance(part.get("properties"), dict):
-            found = True
-            required = set(part.get("required") or [])
-            for name in part["properties"]:
-                fields[str(name)] = name in required
-    return fields if found else None
+        return _schema_fields(schema.get("items"), spec, depth + 1)
+    found: List[Dict[str, bool]] = []
+    if isinstance(schema.get("properties"), dict):
+        required = set(schema.get("required") or [])
+        found.append({str(name): name in required for name in schema["properties"]})
+    for part in schema.get("allOf") or []:
+        fields = _schema_fields(part, spec, depth + 1)
+        if fields is not None:
+            found.append(fields)
+    return {name: needed for fields in found for name, needed in fields.items()} if found else None
 
 
 def _json_schema(content):
@@ -203,25 +255,38 @@ def _json_schema(content):
     return None
 
 
-def operation_shape(operation: dict, path_item: dict, spec: dict) -> Shape:
+def operation_shape(operation: dict, path_item: dict, spec: object) -> Shape:
+    """What one operation of a spec takes and gives. `spec` is the SpecFile it stands in, or what that file holds."""
+    here = spec if isinstance(spec, SpecFile) else SpecFile(spec)
     shape = Shape(source="the spec")
-    body = _deref(operation.get("requestBody"), spec)
+    body, there = here.follow(operation.get("requestBody"))
     if body:
-        shape.body = _schema_fields(_json_schema(body.get("content")), spec)
-    parameters = [(_deref(p, spec) or {}) for p in (path_item.get("parameters") or []) + (operation.get("parameters") or [])]
-    for p in parameters:   # Swagger 2 puts the body among the parameters
-        if p.get("in") == "body" and shape.body is None:
-            shape.body = _schema_fields(p.get("schema"), spec)
-    shape.query = {str(p.get("name")): bool(p.get("required")) for p in parameters if p.get("in") == "query"}
+        shape.body = _schema_fields(_json_schema(body.get("content")), there)
+    if operation.get("requestBody") and shape.body is None:
+        shape.hidden.add("body")
+    query: Dict[str, bool] = {}
+    for written in (path_item.get("parameters") or []) + (operation.get("parameters") or []):
+        p, there = here.follow(written)
+        if p is None:
+            shape.hidden |= {"query", "body"}
+        elif p.get("in") == "query":
+            query[str(p.get("name"))] = bool(p.get("required"))
+        elif p.get("in") == "body" and shape.body is None:      # Swagger 2 puts the body among the parameters
+            shape.body = _schema_fields(p.get("schema"), there)
+            if shape.body is None:
+                shape.hidden.add("body")
+    shape.query = query
     responses = operation.get("responses")
-    if isinstance(responses, dict):
-        for code in ("200", "201", 200, 201):
-            response = _deref(responses.get(code), spec)
-            if response:
-                fields = _schema_fields(_json_schema(response.get("content")) or response.get("schema"), spec)
-                if fields is not None:
-                    shape.response = sorted(fields)
-                    break
+    for code in ("200", "201", 200, 201) if isinstance(responses, dict) else ():
+        response, there = here.follow(responses.get(code))
+        schema = (_json_schema(response.get("content")) or response.get("schema")) if response else None
+        fields = _schema_fields(schema, there) if schema else None
+        if fields is not None:
+            shape.response = sorted(fields)
+            shape.hidden.discard("response")
+            break
+        if schema or (responses.get(code) and response is None):
+            shape.hidden.add("response")
     return shape
 
 
@@ -318,6 +383,8 @@ def resolve_body_types(call_shapes: Iterable[Shape], types: Dict[str, Tuple[Dict
             fields, more = types[shape.body_type]
             shape.body, shape.body_open = dict(fields), more
             shape.source = f"the frontend type `{shape.body_type}`"
+            if not more:
+                shape.hidden.discard("body")
 
 
 def object_keys(literal: str) -> Tuple[Optional[List[str]], bool]:
@@ -347,24 +414,40 @@ def call_shape(source: str, call_start: int, url: str, axios_method: str = "") -
         names = [p.split("=", 1)[0] for p in query.split("&") if p and not p.startswith("${")]
         if all(re.match(r"^[\w\-\[\].]+$", n) for n in names):
             shape.query = {n: True for n in names}
+    if any(p.startswith("${") for p in query.split("&")) or (query and shape.query is None):
+        shape.hidden.add("query")
     paren = source.find("(", call_start)
     call = _balanced(source, paren) if paren != -1 else ""
-    if not call:
+    first = re.match(r"\(\s*(['\"`])(?:\\.|(?!\1).)*\1\s*", call, re.DOTALL)
+    if not first:
+        shape.hidden |= {"body", "query"}
         return shape
+    if call[first.end()] not in ",)":                # fetch("/orders?" + parameters)
+        shape.hidden.add("query")
+    others = [part.strip() for part in _split_top(call[first.end():-1], ",")][1:]
     literal, variable = "", ""
     if axios_method:
-        if axios_method.lower() in ("post", "put", "patch"):
-            m = re.match(r"\(\s*(['\"`])(?:\\.|(?!\1).)*\1\s*,\s*", call, re.DOTALL)
-            if m and call[m.end():m.end() + 1] == "{":
-                literal = _balanced(call, m.end())
-            elif m:
-                variable = (re.match(r"([A-Za-z_$][\w$]*)\s*[,)]", call[m.end():]) or [None, ""])[1]
-    else:
-        m = re.search(r"\bbody\s*:\s*JSON\.stringify\(\s*", call)
-        if m and call[m.end():m.end() + 1] == "{":
-            literal = _balanced(call, m.end())
-        elif m:
-            variable = (re.match(r"([A-Za-z_$][\w$]*)\s*\)", call[m.end():]) or [None, ""])[1]
+        sends = axios_method.lower() in ("post", "put", "patch")
+        if sends and others:
+            if others[0].startswith("{"):
+                literal = _balanced(others[0], 0)
+            else:
+                variable = others[0] if re.match(r"^[A-Za-z_$][\w$]*$", others[0]) else ""
+                shape.hidden |= {"body"} if others[0] not in ("null", "undefined") else set()
+        for config in others[1:] if sends else others:       # axios.get(url, {params: {...}})
+            readable = config.startswith("{") and "..." not in config
+            shape.hidden |= {"query"} if not readable or re.search(r"\bparams\b", config) else set()
+            shape.hidden |= {"body"} if not sends and (not readable or re.search(r"\bdata\b", config)) else set()
+    elif others:
+        options = others[0]
+        m = re.search(r"\bbody\s*:\s*JSON\.stringify\(\s*", options)
+        if m and options[m.end():m.end() + 1] == "{":
+            literal = _balanced(options, m.end())
+        else:
+            variable = (re.match(r"([A-Za-z_$][\w$]*)\s*\)", options[m.end():]) or [None, ""])[1] if m else ""
+            keys, spread = object_keys(options)
+            if keys is None or spread or "body" in keys:
+                shape.hidden.add("body")
     if variable:
         # The nearest earlier declaration of that name with a type: (req: NewOrder) or const req: NewOrder
         before = source[max(0, call_start - 1500):call_start]
@@ -376,6 +459,8 @@ def call_shape(source: str, call_start: int, url: str, axios_method: str = "") -
         if keys is not None:
             shape.body = {k: True for k in keys}
             shape.body_open = spread
+        if keys is None or spread:
+            shape.hidden.add("body")
     return shape
 
 
@@ -388,6 +473,7 @@ class ShapeFinding:
     title: str
     detail: str
     where: str = ""
+    about: str = ""                  # body, query or response, see Shape.hidden
 
 
 def _list(names: Iterable[str]) -> str:
@@ -401,44 +487,45 @@ def compare_spec_to_backend(name: str, spec: Shape, backend: Shape, where: str) 
         if required_unlisted:
             out.append(ShapeFinding(
                 "wrong_now", f"{name}: the backend requires {_list(required_unlisted)}, which the spec does not list",
-                "A client written from the spec will be refused.", where))
+                "A client written from the spec will be refused.", where, "body"))
         unknown = set(spec.body) - set(backend.body)
         if unknown:
             out.append(ShapeFinding(
                 "likely", f"{name}: the spec lists {_list(unknown)}, which the backend does not accept",
-                f"The backend model `{backend.source}` has no such field, so the value is ignored or refused.", where))
+                f"The backend model `{backend.source}` has no such field, so the value is ignored or refused.", where, "body"))
         looser = {f for f, req in backend.body.items() if req and f in spec.body and not spec.body[f]}
         if looser:
             out.append(ShapeFinding(
                 "likely", f"{name}: the spec says {_list(looser)} is optional, but the backend requires it",
-                "A client that leaves it out, as the spec allows, will be refused.", where))
-    elif spec.body is None and backend.body and any(backend.body.values()) and not backend.body_open:
+                "A client that leaves it out, as the spec allows, will be refused.", where, "body"))
+    elif spec.body is None and "body" not in spec.hidden and backend.body and any(backend.body.values()) \
+            and not backend.body_open:
         out.append(ShapeFinding(
             "likely", f"{name}: the backend takes a request body the spec does not describe",
-            f"Required: {_list(f for f, req in backend.body.items() if req)}.", where))
+            f"Required: {_list(f for f, req in backend.body.items() if req)}.", where, "body"))
     if spec.query is not None and backend.query is not None:
         required_unlisted = {f for f, req in backend.query.items() if req and f not in spec.query}
         if required_unlisted:
             out.append(ShapeFinding(
                 "wrong_now",
                 f"{name}: the backend requires the query parameter {_list(required_unlisted)}, which the spec does not list",
-                "A client written from the spec will be refused.", where))
+                "A client written from the spec will be refused.", where, "query"))
         unknown = set(spec.query) - set(backend.query)
         if unknown:
             out.append(ShapeFinding(
                 "likely", f"{name}: the spec lists the query parameter {_list(unknown)}, which the backend does not read",
-                "The value is silently ignored.", where))
+                "The value is silently ignored.", where, "query"))
     if spec.response is not None and backend.response is not None:
         missing = set(spec.response) - set(backend.response)
         extra = set(backend.response) - set(spec.response)
         if missing:
             out.append(ShapeFinding(
                 "wrong_now", f"{name}: the spec promises {_list(missing)} in the response, which the backend does not return",
-                "A client that reads it gets nothing.", where))
+                "A client that reads it gets nothing.", where, "response"))
         if extra:
             out.append(ShapeFinding(
                 "likely", f"{name}: the backend returns {_list(extra)}, which the spec does not mention",
-                "Check that nothing private is returned by accident.", where))
+                "Check that nothing private is returned by accident.", where, "response"))
     return out
 
 
@@ -449,24 +536,24 @@ def compare_frontend_to_backend(name: str, call: Shape, backend: Shape, where: s
         if missing and not call.body_open:
             out.append(ShapeFinding(
                 "wrong_now", f"{name}: the frontend does not send {_list(missing)}, which the backend requires",
-                "The request will be refused.", where))
+                "The request will be refused.", where, "body"))
         unknown = set(call.body) - set(backend.body)
         if unknown:
             out.append(ShapeFinding(
                 "likely", f"{name}: the frontend sends {_list(unknown)}, which the backend does not accept",
                 f"The backend model `{backend.source}` has no such field, so what the user entered is dropped or refused.",
-                where))
+                where, "body"))
     if call.query is not None and backend.query is not None:
         unknown = set(call.query) - set(backend.query)
         if unknown:
             out.append(ShapeFinding(
                 "likely", f"{name}: the frontend sends the query parameter {_list(unknown)}, which the backend does not read",
-                "The value is silently ignored.", where))
+                "The value is silently ignored.", where, "query"))
         # A call with no query string in its text may still add one in code, so only a
         # written query string is checked for missing parameters.
         missing = {f for f, req in backend.query.items() if req and f not in call.query}
         if missing:
             out.append(ShapeFinding(
     "wrong_now", f"{name}: the frontend does not send the query parameter {_list(missing)}, which the backend requires",
-    "The request will be refused.", where))
+    "The request will be refused.", where, "query"))
     return out

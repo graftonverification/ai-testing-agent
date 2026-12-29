@@ -36,7 +36,7 @@ import ast
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Sequence
+from typing import Dict, List, Optional, Sequence
 
 # REQ-12, FR-3, NFR-10, US-7, AC-2.1, BR-4, SEC-9 ...
 ID_PATTERN = re.compile(r"\b([A-Z]{2,5}-\d+(?:\.\d+)*)\b")
@@ -70,6 +70,7 @@ class TraceReport:
     uncovered: List[Requirement]
     untraced_tests: List[TestRef]
     unknown_references: Dict[str, List[str]]  # id that is not a requirement -> test labels
+    unread: List[str] = field(default_factory=list)  # test files that could not be read, and why
 
     @property
     def coverage(self) -> float:
@@ -149,8 +150,10 @@ def scan_test_source(source: str, filename: str) -> List[TestRef]:
     return tests
 
 
-def scan_tests(paths: Sequence[str]) -> List[TestRef]:
-    """Scan test files (test_*.py or *_test.py) under the given files and directories."""
+def scan_tests(paths: Sequence[str], unread: Optional[List[str]] = None) -> List[TestRef]:
+    """Scan test files (test_*.py or *_test.py) under the given files and directories.
+
+    A file that cannot be read has its name and the reason added to `unread`."""
     files: List[Path] = []
     for raw in paths:
         path = Path(raw)
@@ -161,11 +164,24 @@ def scan_tests(paths: Sequence[str]) -> List[TestRef]:
     tests: List[TestRef] = []
     for file in files:
         try:
-            source = file.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
+            source = file.read_text(encoding="utf-8-sig")
+            ast.parse(source)
+        except (OSError, SyntaxError, ValueError) as exc:
+            why = ("it could not be opened" if isinstance(exc, OSError) else
+                   f"a mistake in line {exc.lineno}" if isinstance(exc, SyntaxError) else "it is not text")
+            if unread is not None:
+                unread.append(f"`{file}`: {why}")
             continue
         tests += scan_test_source(source, str(file))
     return tests
+
+
+def trace(requirements: List[Requirement], paths: Sequence[str]) -> TraceReport:
+    """Line the tests in these files and folders up with the requirements."""
+    unread: List[str] = []
+    report = build_report(requirements, scan_tests(paths, unread))
+    report.unread = unread
+    return report
 
 
 def build_report(requirements: List[Requirement], tests: List[TestRef]) -> TraceReport:
@@ -199,6 +215,10 @@ def render_markdown(report: TraceReport) -> str:
         "too little. `validate` shows whether a test can fail at all.",
         "",
     ]
+    if report.unread:
+        lines += ["## Test files that could not be read", "", "Nobody can say what these check.", ""]
+        lines += [f"- {name}" for name in report.unread]
+        lines.append("")
     if report.uncovered:
         lines += ["## Requirements with no test", ""]
         lines += [f"- **{r.id}** {r.text}" for r in report.uncovered]

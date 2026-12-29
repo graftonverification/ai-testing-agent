@@ -144,6 +144,7 @@ def build(app_path: str, audit_report: app_audit.AuditReport, browser=None, trac
         report.parts.append(Part("Tests against requirements", True,
                                  f"{total - len(trace.uncovered)} of {total} requirements have a test; "
                                  f"{len(trace.tests)} tests read."))
+        report.not_done += [f"Tests against requirements: {name}" for name in trace.unread]
         for req in trace.uncovered:
             report.items.append(Item("likely", "Tests", f"{req.id} has no test",
                                      f"“{req.text[:140]}” Nothing would notice if this stopped working.",

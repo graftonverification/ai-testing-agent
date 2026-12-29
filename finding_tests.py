@@ -117,6 +117,18 @@ def _cannot_exist(path):
     return path.rstrip("/") + "/ata-no-such-address"
 
 
+def _not_the_start_page(response, method, path):
+    """Skip when any address gets this page. Some servers send their start page for each one they do not know."""
+    if _answer(response) != "through" or "html" not in response.headers.get("Content-Type", "").lower():
+        return
+    control = _send(method, _cannot_exist(path))
+    seen = [[r.status_code] + [r.headers.get(name) for name in ("Location", "Content-Type", "Content-Length", "ETag")]
+            for r in (response, control)]
+    if seen[0] == seen[1]:
+        pytest.skip("the server answered " + _said(response) + ", as it does for an address that cannot exist: the "
+                    "route or the row was not found")
+
+
 def _known_to_the_server(response, method, path):
     """Skip when the answer does not show that the route exists."""
     if _answer(response) == "error":
@@ -219,6 +231,7 @@ def generate(findings: list, bodies=None) -> Tuple[str, int, List[str]]:
             lines += [
                 f"    response = _send({method!r}, {path!r})",
                 "    _nothing_shown(response, \"FINDINGS_PATH_ID\")",
+                f"    _not_the_start_page(response, {method!r}, {path!r})",
                 f"    assert _answer(response) == \"refused\", (",
                 f"        {f'{method} {path} let a caller through without signing in: '!r} + _said(response))",
             ]

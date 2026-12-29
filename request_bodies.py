@@ -19,8 +19,9 @@ from __future__ import annotations
 
 import json
 import re
-from pathlib import Path
 from typing import Dict, Optional, Tuple
+
+import app_audit
 
 PROBE_EMAIL = "audit-probe@example.com"
 PROBE_TEXT = "audit-probe"
@@ -225,7 +226,7 @@ def load(source: str, timeout: int = 10) -> Tuple[Optional[dict], str]:
         spec = parse(reply.text) if reply.status_code == 200 else None
         return spec, source if spec is not None else f"{source} did not return an API spec"
     try:
-        spec = parse(Path(source).read_text(encoding="utf-8"))
-    except OSError as exc:
+        spec = parse(app_audit.read_given(source))
+    except (OSError, ValueError) as exc:
         return None, f"cannot read {source}: {exc}"
     return spec, source if spec is not None else f"{source} is not an API spec"

@@ -29,14 +29,16 @@ run looked for it in a way that would have found it again. That depends on how i
 
     by a request       the same request was made again and answered as it should be
     in the source      everything the earlier run could read was read, the source hides no more
-                       than it did, and the requirement or rule behind the question is still there
+                       than it did, and the requirement or rule behind the question is still there.
+                       The same fault in a file that was renamed is still the same fault
     in the browser     its page was opened again, for the same kind of visitor
     by a test          that test passed
     a cell, a journey  tried again, and it held
 
 A fault behind a route that is gone, from the source and from the running system, is settled
-too. A fault nobody can look for any more, because its test or its rule was taken out on
-purpose, stays until a person deletes its entry under `faults`.
+too, and so is a missing route that nothing asks for any more. A fault nobody can look for any
+more, because its test or its rule was taken out on purpose, stays until a person deletes its
+entry under `faults`.
 """
 
 from __future__ import annotations
@@ -64,7 +66,7 @@ REQUEST, SOURCE, BROWSER, TEST, CELL, JOURNEY = "request", "source", "browser", 
 # What is remembered of a fault. Only what is not empty is written.
 _FAULT = {"title": "", "first": "", "last": "", "seen_by": "", "where": "",
           "check": "", "method": "", "path": "",                       # the request that shows it
-          "asked_by": "", "relies_on": "",                             # see app_audit.Finding
+          "asked_by": "", "relies_on": [],                             # see app_audit.Finding
           "unread": {}, "layers": [], "unreadable": {},                # what could not be read then, and what was found
           "pages": [], "refused": [], "signed_in": False}              # see browser_audit.Observation.opened_again
 # What a check that is fine says, by the kind of question that was asked of the running system.
@@ -106,7 +108,7 @@ def _whole(entry) -> Optional[dict]:
     fault = {name: entry.get(name, copy.copy(empty)) for name, empty in _FAULT.items()}
     if not all(type(fault[name]) is type(empty) for name, empty in _FAULT.items()):
         return None
-    texts = fault["layers"] + fault["pages"] + fault["refused"] + list(fault["unread"].values())
+    texts = fault["layers"] + fault["pages"] + fault["refused"] + fault["relies_on"] + list(fault["unread"].values())
     if not all(isinstance(text, str) for text in texts) or not all(type(n) is int for n in fault["unreadable"].values()):
         return None
     if not all(fault[name] for name in ("title", "first", "last", "seen_by")):
@@ -184,19 +186,19 @@ def snapshot(run, app_path: str, today: Optional[datetime.date] = None) -> Tuple
         states[key] = state
         if state != WRONG or key in wrong:
             return
-        told = {name: getattr(finding, name, "") for name in ("check", "method", "path", "asked_by", "relies_on")}
-        wrong[key] = {**copy.deepcopy(_FAULT), "title": title, "seen_by": seen_by, "where": where, **told, **more}
+        told = {name: getattr(finding, name, _FAULT[name]) for name in ("check", "method", "path", "asked_by", "relies_on")}
+        wrong[key] = copy.deepcopy({**_FAULT, "title": title, "seen_by": seen_by, "where": where, **told, **more})
 
     looked_at = {"unread": {file: why for file, why in model.files_skipped.items() if model.matters(file, why)},
-                 "layers": [layer for layer, count in model.layers().items() if count],
-                 "unreadable": {kind: count for kind, count in model.unreadable.items() if count}}
+                 "layers": [layer for layer, count in model.layers().items() if count]}
     answers = {_test_key(c): c.verdict for c in run.confirmations}
     for f in run.audit.findings:
         place = audit_diff.without_line(f.where)
         title = f"{f.title} [{place}]"
         key = _test_key(f) if f.check and f.method and f.path else f"finding: {title}"
         put(key, WRONG if f.group == "wrong_now" else f.group, title,
-            REQUEST if answers.get(key) == "confirmed" else SOURCE, place, f, **looked_at)
+            REQUEST if answers.get(key) == "confirmed" else SOURCE, place, f, **looked_at,
+            unreadable=audit_diff.hidden_places(model, f.relies_on))
     for key, verdict in answers.items():
         if verdict != "confirmed":
             put(key, FINE if verdict == "cleared" else NOT_RUN)
@@ -233,17 +235,39 @@ def snapshot(run, app_path: str, today: Optional[datetime.date] = None) -> Tuple
 # ── Looking again ─────────────────────────────────────────────────────────────
 
 
-def to_ask_again(memory: Memory, findings: list) -> List[app_audit.Finding]:
-    """Holes that a request showed in an earlier run and the source shows no longer.
+def _said(fault: dict) -> str:
+    """What a fault says, without the place its title ends with."""
+    place = f" [{fault['where']}]"
+    return fault["title"][:-len(place)] if fault["title"].endswith(place) else fault["title"]
 
-    A check that has appeared in the source may not be deployed, or may not work. Only the same
-    request can say that the hole is closed."""
+
+def _moved_from(fault: dict, faults: Dict[str, dict], root: str) -> str:
+    """Which of these remembered faults is this one, from a file that was renamed or whose code went elsewhere."""
+    def plain(f: dict) -> dict:
+        return {"group": "", "title": _said(f), "where": f["where"], "relies_on": f["relies_on"]}
+
+    return next((key for key, old in faults.items() if fault["seen_by"] == old["seen_by"] == SOURCE
+                 and audit_diff.moved(plain(old), plain(fault), root)), "")
+
+
+def _still_named(fault: dict, model) -> bool:
+    """Whether the frontend or the API spec still asks for the route a fault is about."""
+    named = {c.key for c in model.calls if c.path} | {o.key for o in model.spec_operations}
+    return app_audit._match((fault["method"], app_audit.normalize_path(fault["path"])), named)
+
+
+def to_ask_again(memory: Memory, findings: list, model) -> List[app_audit.Finding]:
+    """What a request showed in an earlier run and the source shows no longer.
+
+    A check or a route that has appeared in the source may not be deployed, or may not work. Only the
+    same request can say so. A route that nothing asks for any more does not have to be there."""
     suspected = {(f.check, f.method, f.path) for f in findings}
-    return [app_audit.Finding("wrong_now", f["title"].rsplit(" [", 1)[0],
+    return [app_audit.Finding("wrong_now", _said(f),
                               f"Seen on the running system on {f['last']}. The source no longer shows it.",
-                              f["where"], f["check"], f["method"], f["path"])
+                              f["where"], f["check"], f["method"], f["path"], relies_on=list(f["relies_on"]))
             for f in memory.faults.values()
-            if f["seen_by"] == REQUEST and f["check"] != "exists" and (f["check"], f["method"], f["path"]) not in suspected]
+            if f["seen_by"] == REQUEST and (f["check"] != "exists" or _still_named(f, model))
+            and (f["check"], f["method"], f["path"]) not in suspected]
 
 
 def pages_to_open_again(memory: Memory) -> List[str]:
@@ -263,8 +287,8 @@ def _source_was_read(fault: dict, audit, read_before: List[str]) -> bool:
     if any(file == place or (file in model.files_skipped and model.matters(file, why))
            for file, why in audit_diff.newly_unread(model, then).items()):
         return False
-    return not audit_diff.lost_layers(model, then.layers) and (
-        fault["relies_on"] not in audit_diff.hides_more(model, then.unreadable))
+    return not audit_diff.lost_layers(model, then.layers) and not audit_diff.hides_more(
+        model, then.unreadable, fault["relies_on"])
 
 
 def _route_is_gone(key: str, fault: dict, run, read_before: List[str]) -> bool:
@@ -289,8 +313,9 @@ def _looked_again(key: str, fault: dict, state: Optional[str], run, read_before:
                 and not (fault["path"] and seen.left_out(fault["path"])))
     if fault["seen_by"] == CELL or (fault["seen_by"] == REQUEST and fault["check"] != "exists"):
         return _route_is_gone(key, fault, run, read_before)
-    # What only the source showed is settled by reading it again. So is a route the frontend needs and
-    # the server did not have: either the source has it now, or nothing asks for it any more.
+    if fault["seen_by"] == REQUEST and _still_named(fault, run.audit.model):
+        return False                    # the source has the route now, and nobody saw the running system answer it
+    # What only the source showed is settled by reading it again, and so is a route nothing asks for any more.
     return fault["seen_by"] in (SOURCE, REQUEST) and state is None and _source_was_read(fault, run.audit, read_before)
 
 
@@ -301,8 +326,13 @@ def compare(run, record: dict, wrong: Dict[str, dict], memory: Memory) -> Tuple[
     was = last.get("states", {})
     changes = Changes(since=str(last.get("date", "")), commit_then=str(last.get("commit", "")),
                       runs_remembered=len(memory.runs))
+    moved: List[str] = []
     for key, fault in sorted(wrong.items()):
         known = memory.faults.get(key)
+        if known is None:
+            left = {k: f for k, f in memory.faults.items() if k not in wrong and k not in moved}
+            moved.append(_moved_from(fault, left, run.audit.model.root))
+            known = left.get(moved[-1])
         faults[key] = {**fault, "first": known["first"] if known else record["date"], "last": record["date"]}
         if known:
             changes.still_wrong.append((fault["title"], known["first"]))
@@ -314,7 +344,7 @@ def compare(run, record: dict, wrong: Dict[str, dict], memory: Memory) -> Tuple[
         else:
             changes.new.append(fault["title"])
     for key, fault in sorted(memory.faults.items()):
-        if key in wrong:
+        if key in wrong or key in moved:
             continue
         title = fault["title"]
         if _looked_again(key, fault, states.get(key), run, memory.read):

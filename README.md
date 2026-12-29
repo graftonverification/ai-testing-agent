@@ -134,7 +134,8 @@ python cli.py validate tests/                  # does each test fail when the re
   wrong one. A test that still passes does not check the response it gets. It covers tests
   that call the system through the `requests` library.
 
-Both exit 1 when they find gaps. `docs/ROADMAP.md` says where this is going.
+Both exit 1 when they find gaps. `trace` exits 3 when it finds none but could not read a test
+file. `docs/ROADMAP.md` says where this is going.
 
 ### Audit an application's source
 
@@ -315,9 +316,10 @@ python cli.py audit path/to/app --baseline baseline.json    # on the pull reques
 With `--baseline` the report shows only what the change did: new findings, fixed findings,
 and a count of what was already there. It exits 1 only when the change adds something that
 is wrong now, so known problems do not block every pull request. A finding that only moved
-to another line is not new. A finding that is gone counts as fixed only if this audit could
-have shown it again: it read everything the earlier one read, and the requirement or rule
-behind the finding is still there. If something that could be read before cannot be read now,
+to another line or another file is not new. A finding that is gone counts as fixed only if
+this audit could have shown it again: it read everything the earlier one read, the change did
+not just hide the code behind it, and the requirement or rule behind the finding is still
+there. If something that could be read before cannot be read now,
 the report says so and it exits 3: that is not a pass. `docs/audit-on-pull-requests.md` has a
 GitHub Actions example.
 

@@ -314,8 +314,8 @@ def _move_the_statements(app):
 def test_what_the_source_no_longer_shows_is_not_called_fixed(tmp_path, hide, relied_on, said):
     change = _after(_copy(tmp_path), hide)
     assert not change.ok and any(line.endswith(said) for line in change.not_examined)
-    assert len([f for f in change.gone if f["relies_on"] == relied_on]) >= 2
-    assert relied_on not in {f["relies_on"] for f in change.fixed}
+    assert len([f for f in change.gone if relied_on in f["relies_on"]]) >= 2
+    assert relied_on not in {name for f in change.fixed for name in f["relies_on"]}
 
 
 def test_one_more_unreadable_address_does_not_stop_a_change_that_fixes_nothing(tmp_path):
