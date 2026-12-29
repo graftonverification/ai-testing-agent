@@ -168,10 +168,13 @@ files or Python strings, SQLAlchemy models), then reports where they disagree:
   frontend request whose address, server or method is not written in the source.
 - **Not examined:** stated every time, including any layer it did not find.
 
-The address of a request may be put together: `'/orders/' + id`, a template text, or a path
-behind the `baseURL` of a client. A request to another server by name is left out, and the
-report says how many there were. If a setting names the server of a client, nothing about its
-requests is "wrong now", because they may go to another backend.
+The address of a request may be put together: `'/orders/' + id`, a template text with a
+constant of the same file in it, or a path behind the `baseURL` of a client. A request to
+another server by name is left out, and the report says how many there were. If a setting names
+the server of a client, nothing about its requests is "wrong now", because they may go to
+another backend. Of a client made with `ky`, only the address and the method are compared, not
+what it sends. If no route shows the base address of a client, such as `/backend`, and the rest
+of the address fits a route, the audit takes it for a word that the development server removes.
 
 Add your requirements to check the code against them:
 

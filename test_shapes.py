@@ -113,6 +113,24 @@ def test_what_a_request_sends_and_what_nobody_can_see(call, body, query, hidden)
     assert (shape.body, shape.query, shape.hidden) == (body, query, hidden)
 
 
+@pytest.mark.parametrize("above, declared, type_", [
+    # The argument of another function above goes by the same name.
+    ("(data: Login) => send(data);", "const add = (data: NewItem) =>", "NewItem"),
+    ("(data: Login) => send(data);", "const add = (id: number, data?: NewItem): Promise<Item> =>", "NewItem"),
+    ("(data: Login) => send(data);", "const add = (data: NewItem = {}) =>", "NewItem"),
+    ("(data: Login) => send(data);", "const data: NewItem = { title };", "NewItem"),
+    ("(data: Login) => send(data);", "function add(data: NewItem) { if (!data) { return; } check(data); return", "NewItem"),
+    ("(data: Login) => send(data);", "function add(data: NewItem) { if (data === null) { return; } check(data); return", "NewItem"),
+    *[("(data: Login) => send(data);", declared, "") for declared in (
+        "const add = (data: Omit<Item, 'id'>) =>", "const add = (data: Login & { title: string }) =>", "const add = (data: { title: string }) =>",
+        "const add = (data: NewItem[]) =>", "const add = (data: NewItem | null) =>", "const add = (data) =>", "const add = data =>", "const add = ({ data }) =>",
+        "const add = (id, data, more): Promise<Item> =>", "function add(id, data) { return", "const { data, error } = await read();", "const data = await read();")],
+])
+def test_the_type_of_what_is_sent_is_the_one_of_this_function(above, declared, type_):
+    source = f"export const login = {above}\nexport {declared} axios.post('/items', data);\n"
+    assert shapes.call_shape(source, source.index("axios.post"), "/items", "post").body_type == type_
+
+
 def test_frontend_bodies_are_read_from_literals_and_typescript_types():
     source = (
         "interface NewItem { name: string; note?: string; 'unit-price': number }\n"
@@ -274,6 +292,15 @@ def test_the_words_of_a_page_are_not_code(words):
     assert [(c.method, c.path) for c in calls] == [("DELETE", "/api/orders/${id}"), ("POST", "/api/orders")]
 
 
+@pytest.mark.parametrize("quote", ["'", '"'])
+def test_a_quote_behind_a_value_is_part_of_the_words(quote):
+    """In a text inside another one the reader sees code, and a quote right behind a value would open a text there."""
+    page = (f"const list = (orders) => `<ul>${{orders.map((o) => `<li>${{o.customer}}{quote}s order</li>`).join('')}}</ul>`;\n"
+            "export const remove = (id) => fetch(`/api/orders/${id}`, { method: 'DELETE' });\n")
+    calls = app_audit.js_calls(shapes.script(page).code, "orders.js")
+    assert [(c.method, c.path) for c in calls] == [("DELETE", "/api/orders/${id}")]
+
+
 @pytest.mark.parametrize("line, texts", [
     ("return'a'", ["a"]), ("case'a':", ["a"]), ("import a from'b';", ["b"]), ("x = {'a':1, \"b\":'c'}", ["a", "b", "c"]), ("sql`SELECT 1`; css `b`", ["SELECT 1", "b"]),
     ("the users' list 'a'", ["a"]), ("a /* never closed f('b')", ["b"]), ("/**/f('a')", ["a"]), ("/*/ 'a' */ f('b')", ["b"]),
@@ -281,6 +308,18 @@ def test_the_words_of_a_page_are_not_code(words):
 def test_where_a_text_begins(line, texts):
     script = shapes.script(line)
     assert [line[begin:end].strip("'\"`") for begin, end in script.texts] == texts
+
+
+@pytest.mark.parametrize("expression, whole, texts", [
+    ("'/orders/' + id + '/items'", "/orders/${id}/items", ["/orders/", "/items"]),
+    ("'/orders/' + 'open/' + id", "/orders/open/${id}", ["/orders/open/"]),
+    ("'/orders/' + order.id.toString()", "/orders/${id}", ["/orders/"]),
+    ("'/orders?page=' + page + '&size=' + size", "/orders?page=${page}&size=${size}", ["/orders?page=", "&size="]),
+    ("'/orders' + query + '&size=' + size", "/orders${query}", ["/orders"]),       # nobody knows what stands behind it
+    ("BASE + '/orders'", "", []),
+])
+def test_an_address_put_together_with_a_plus(expression, whole, texts):
+    assert shapes.address_of(expression) == (whole, texts)
 
 
 @pytest.mark.parametrize("text", ["(" * 60000 + "}" * 60000, "([{" * 30000 + ")" * 30000, "x /* y " * 30000, "a'" * 60000, "a ` b " * 60001, "\n" * 200000, "a" * 200000])

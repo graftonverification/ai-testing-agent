@@ -243,7 +243,9 @@ def test_inserted_arguments_are_likely_and_inserted_local_pieces_are_unclear(tmp
     ("SELECT id FROM orders WHERE {}", True), ("SELECT {} FROM orders", True), ("SELECT id, {} FROM orders", True), ("UPDATE orders SET {} WHERE id = ?", True),
     ("INSERT INTO orders (id, {}) VALUES ({}, {})", True), ("SELECT id FROM orders ORDER BY {}", True), ("SELECT id FROM orders WHERE a = {} AND {}", True),
     ("SELECT id FROM orders", False), ("SELECT id FROM orders WHERE id = {}", False), ("SELECT id FROM orders WHERE id IN ({}) AND x = '{}'", False),
-    ("INSERT INTO orders (id) VALUES ({}, {})", False), ("SELECT id FROM orders LIMIT {} OFFSET {}", False), ("SELECT id FROM orders WHERE d BETWEEN {} AND {}", False),
+    ("INSERT INTO orders (id) VALUES ({}, {})", False), ("INSERT INTO orders (id, user, name) VALUES ({}, {}, COALESCE({}, 'none'), NOW())", False),
+    ("INSERT INTO orders (id) VALUES ((SELECT {} FROM bills))", True), ("INSERT INTO orders (id) VALUES (LOWER(SELECT {} FROM bills))", True),
+    ("SELECT id FROM orders LIMIT {} OFFSET {}", False), ("SELECT id FROM orders WHERE d BETWEEN {} AND {}", False),
     ("SELECT id FROM orders WHERE name LIKE '%{}%'", False), ("SELECT id FROM orders WHERE id = ${} OR x = :{}", False),
 ])
 def test_a_piece_put_into_a_statement_can_name_a_column_or_be_a_value(statement, unknown):

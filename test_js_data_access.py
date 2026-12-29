@@ -174,7 +174,9 @@ def test_long_and_unfinished_files_cost_no_time(tmp_path):
     ("db.query(MINE)", True), ("db.prepare(MINE).all(1)", True), ("db.all(MINE, [], done)", True), ("db.any(MINE)", True),
     ("pool.execute(QUERIES.mine)", True), ("client.query({ text: MINE })", True), ("db.oneOrNone(MINE)", True),
     ("cache.get(key)", False), ("list.all(MINE)", False), ("rows.find((row) => row.id)", False), ("rows.find(function (row) { })", False),
-    ("db.query('SELECT id FROM orders')", False), ("db.query('BEGIN')", False), ("rows.map(shown)", False)])
+    ("db.query('SELECT id FROM orders')", False), ("db.query('BEGIN')", False), ("rows.map(shown)", False),
+    ("db.query('SELECT ' + FIELDS + ' FROM orders')", True), ("res.send(`Dear ${name}, your order ${id} is on its way`)", False),
+    ("res.send('Dear ' + name + ', thank you')", False)])
 def test_a_statement_that_is_kept_elsewhere_is_noticed(call, hidden):
     two = "function find(id) { return db.query('SELECT id FROM orders WHERE id = $1', [id]); }\n"
     index = js_data_access.index_functions([("a.js", two), ("b.js", two)])

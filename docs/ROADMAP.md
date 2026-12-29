@@ -138,9 +138,17 @@ Known limits of the frontend requests: an address and a route count as the same 
 have a fixed word, or both a value, in the same place. So the audit calls these "wrong now",
 although a route answers them: `/api/settings/theme` with `GET /api/settings/{key}`,
 `/api/${area}/orders` with `GET /api/admin/orders`, and `/reports/${id}.pdf` with
-`GET /reports/{name}`. None of our own projects has such a request. The requests of a client
-that is handed on through an index file (`export { api } from './http'`) are not read. In the
-database, a table that gets a new name with `ALTER TABLE ... RENAME TO` is known by its old name.
+`GET /reports/{name}`. None of our own projects has such a request.
+
+These also give a false "wrong now", because the audit does not know what answers the request: a
+file in `public/` such as `/config.json`, a route of Next.js itself (`app/api/session/route.ts`),
+Express routes written as `app.route('/things').get(...)`, and a FastAPI router whose prefix is
+put together (`prefix=f"{API}/orders"`). So does a body in camelCase that Pydantic renames
+(`alias_generator=to_camel`).
+
+The requests of a client that is handed on through an index file (`export { api } from './http'`)
+are not read. In the database, a table that gets a new name with `ALTER TABLE ... RENAME TO` is
+known by its old name.
 
 Go beyond route decorators: which handler reads and writes which data, which checks run
 before it, what it returns on each path. Store this as a model the later stages query, so a

@@ -41,7 +41,7 @@ import re
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
+from typing import Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Sequence, Set, Tuple
 
 import data_access
 import js_data_access
@@ -98,7 +98,7 @@ class ApiCall:
     line: int
     raw: str = ""
     shape: Optional[shapes.Shape] = None
-    base: str = ""  # what the client puts in front of each address, see _base_of
+    base: str = ""  # what stands in front of each address: of the client, see _base_of, or a constant of the file
     written: List[str] = field(default_factory=list)  # the texts in the source that make the address
     goes_on: bool = False  # `path` is only how it begins: /api/orders of /api/orders${query}
 
@@ -243,6 +243,7 @@ def normalize_path(path: str) -> str:
 _PREFIX = re.compile(r"^/(api/v\d+|api|v\d+)(?=/)")
 
 
+@functools.lru_cache(maxsize=20_000)
 def _parts(address: str) -> Tuple[str, ...]:
     """An address as its parts, without what stands in front of it: `${API}/orders/${id}?page=1` → orders, {}."""
     address = re.sub(r"\$\{[^{}]*\}", "{}", address)
@@ -254,6 +255,7 @@ def _last_fixed(parts: Sequence[str]) -> str:
     return next((part for part in reversed(parts) if part != "{}"), "")
 
 
+@functools.lru_cache(maxsize=20_000)
 def _bare(parts: Tuple[str, ...]) -> Tuple[str, ...]:
     """The parts of an address without /api or /api/v1 in front."""
     return _parts(_PREFIX.sub("", "/" + "/".join(parts)))
@@ -268,7 +270,7 @@ def _may_become(begun: str, path: str) -> bool:
                for whole in (_parts(path), _bare(_parts(path))))
 
 
-def written_for(model: AppModel, path: str) -> Tuple[List[str], List[str]]:
+def written_for(model: AppModel, method: str, path: str) -> Tuple[List[str], List[str]]:
     """Where something is written that this address could be made of, while nobody can see what it is used for: the
     files with the address itself, "/api/orders/" or "/orders/" for /api/orders/{id}, and those with its last words
     only, such as "orders". Those may be anything."""
@@ -281,7 +283,7 @@ def written_for(model: AppModel, path: str) -> Tuple[List[str], List[str]]:
                  for start in range(max(0, last + 1 - len(parts)), last + 1) if address[start:start + len(parts)] == parts]
         if found:
             (whole if "/" in text and any(found) else words).append(file)
-    return whole + [c.file for c in model.calls if c.goes_on and _may_become(c.path, path)], words
+    return whole + [c.file for c in model.calls if c.goes_on and c.method in ("", method) and _may_become(c.path, path)], words
 
 
 def _note_addresses(model: AppModel, file: str, texts: Iterable[str], seen: Iterable[str] = ()) -> None:
@@ -572,6 +574,7 @@ def apply_router_prefixes(routes: List[Route], trees) -> List[ast.AST]:
         return out
 
     own: Dict[Tuple[str, str], Tuple[Optional[ast.AST], List[str]]] = {}     # (file, variable) → prefix, evidence
+    blueprints: Set[Tuple[str, str]] = set()
     includes: List[Tuple[str, str, ast.AST, Optional[ast.AST], List[str]]] = []  # file, parent, child node, prefix, evidence
     for file, tree in trees:
         for node in ast.walk(tree):
@@ -582,6 +585,8 @@ def apply_router_prefixes(routes: List[Route], trees) -> List[ast.AST]:
                     keyword = "url_prefix" if kind == "Blueprint" else "prefix"
                     prefix = next((k.value for k in node.value.keywords if k.arg == keyword), None)
                     own[(file, targets[0].id)] = (prefix, evidence_of(node.value))
+                    if kind == "Blueprint":
+                        blueprints.add((file, targets[0].id))
             if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
                     and node.func.attr in ("include_router", "register_blueprint") and node.args):
                 keyword = "url_prefix" if node.func.attr == "register_blueprint" else "prefix"
@@ -628,6 +633,8 @@ def apply_router_prefixes(routes: List[Route], trees) -> List[ast.AST]:
             parent_key, include_prefix, include_evidence = parents[key]
             used.extend([include_prefix] if include_prefix is not None else [])
             above, above_evidence = resolve(parent_key, depth + 1) if parent_key else ("", [])
+            if key in blueprints and include_prefix is not None:       # Flask takes this one in place of the blueprint's own
+                prefix = None
             return above + text_of(include_prefix) + text_of(prefix), above_evidence + include_evidence + evidence
         return text_of(prefix), list(evidence)
 
@@ -661,14 +668,20 @@ _URL_OPTION = re.compile(r"\burl\s*:\s*" + _QUOTED, re.DOTALL)
 _EXPRESS_DYNAMIC = re.compile(r"\b(\w+)\.(?:get|post|put|patch|delete)\(\s*[A-Za-z_$][^,()\n]*,")
 _METHOD_OPTION = re.compile(r"\bmethod\s*:\s*['\"`](\w+)['\"`]", re.IGNORECASE)
 # What calls the backend besides fetch: axios, and what is made of it. const http = axios.create({...})
-_MAKES_A_CLIENT = r"(?:axios|ky)\s*\.\s*(?:create|extend)\s*\("
+_MAKES_A_CLIENT = r"(?P<library>axios|ky)\s*\.\s*(?:create|extend)\s*\("
 _NAMED_CLIENT = re.compile(r"(?<![\w$])([A-Za-z_$][\w$]*)\s*(?::[^=;]{0,100})?=\s*" + _MAKES_A_CLIENT)
 _TEXT = r"(?P<quote>['\"`])(?P<url>(?:(?!(?P=quote))[^\\\n])*)(?P=quote)"
 _BASE = re.compile(r"\b(?:baseURL|prefixUrl)\s*:\s*" + _TEXT + r"\s*[,})]")
 _BASE_LATER = re.compile(r"(?<![\w$.])([A-Za-z_$][\w$]*)\.defaults\.baseURL\s*=(?!=)\s*(?:" + _TEXT + r"\s*(?:[;,)}]|\n|\Z))?")
 _NO_BASE_SHOWN = "${baseURL}"
+_AXIOS_FOR_ALL = re.compile(r"(?<![\w$])\$axios\s*=\s*axios\b(?!\s*[.(])")       # Vue.prototype.$axios = axios
+# const API_URL = '/api/orders'
+_CONSTANT = re.compile(r"(?<![\w$.])const\s+(?P<name>[A-Za-z_$][\w$]*)\s*(?::\s*string\s*)?=\s*" + _TEXT + r"\s*(?:as\s+const\s*)?(?=[;,\n]|\Z)")
 # An address that names no server, or this machine.
 _HERE = re.compile(r"(?!\w+:)|https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?![\w.-])")
+# A server with a name of its own, such as api.github.com. One word (http://backend:8000) or a number (http://192.168.1.20)
+# may be this application, on another machine or in another container.
+_NAMED_SERVER = re.compile(r"https?://(?![\d.]+(?![\w.-]))(?:[\w-]+\.)+(?!(?:local|internal|localhost|lan|test)(?![\w.-]))[\w-]+(?![\w.$-])")
 _DEFAULT_EXPORT = re.compile(r"(?:\bexport\s+default|\bmodule\.exports\s*=)\s*(?:(?P<made>" + _MAKES_A_CLIENT + r")|(?P<name>[A-Za-z_$][\w$]*))")
 _IMPORTED = re.compile(r"\bimport\s+(?P<names>[\w$\s{},*]{1,400}?)\s+from\s*['\"](?P<file>[^'\"\n]+)['\"]"
                        r"|\b(?:const|let|var)\s+(?P<taken>[\w$]+|\{[^}]{1,400}\})\s*=\s*require\(\s*['\"](?P<from>[^'\"\n]+)['\"]")
@@ -689,8 +702,13 @@ def _url_path(url: str) -> str:
     return url
 
 
-def _another_server(address: str) -> bool:
-    return bool(re.match(r"https?://\w", address)) and not _HERE.match(address)
+def _in_one_name(url: str) -> str:
+    """An address in which a value with a ? in it goes by its last name: ${order?.id} is ${id}. That ? begins no query."""
+    def name(value) -> str:
+        names = re.findall(r"[\w$]+", re.sub(r"\.\w+\(\)\s*$", "", value.group(1).split("??")[0]))
+        chosen = not re.fullmatch(r"[\s\w$.!?()\[\]]*", value.group(1))         # ${a ? 'b' : 'c'} is one of two texts
+        return value.group(0) if chosen or not names or "?" not in value.group(1) else "${" + names[-1] + "}"
+    return re.sub(r"\$\{([^{}]*)\}", name, url)
 
 
 def js_routes(source: str, filename: str, clients: Iterable[str] = ()) -> List[Route]:
@@ -733,27 +751,45 @@ def _base_of(options: str) -> str:
     return "" if nothing else _NO_BASE_SHOWN
 
 
-def js_clients(sources: Iterable[Tuple[str, str]]) -> Dict[str, Dict[str, str]]:
+class Client(NamedTuple):
+    """What a request is sent with, besides fetch."""
+    base: str = ""     # what it puts in front of each address, see _base_of
+    ky: bool = False   # made with ky, which takes { json: order } where axios takes the order
+
+
+def js_clients(sources: Iterable[Tuple[str, str]]) -> Dict[str, Dict[str, Client]]:
     """What each file calls the backend by, besides fetch: axios, and what was made of it here or in the file it is
-    imported from. Each name with what stands in front of its addresses, see _base_of."""
+    imported from."""
     sources = list(sources)
     later = [(file, m.group(1), m.group("url") if m.group("quote") else _NO_BASE_SHOWN)
              for file, source in sources for m in _BASE_LATER.finditer(source)]
-    everywhere = next((base for _, name, base in later if name == "axios"), "")
-    own: Dict[str, Dict[str, str]] = {}
-    exported: Dict[str, str] = {}                    # file → what its default export puts in front
+    for_axios = {base for _, name, base in later if name == "axios"}     # one for development, and another for production
+    everywhere = Client(_NO_BASE_SHOWN if len(for_axios) > 1 else "".join(for_axios))
+    own: Dict[str, Dict[str, Client]] = {}
+    exported: Dict[str, Client] = {}                 # file → its default export
     places: Dict[str, List[Tuple[str, str]]] = {}    # last part of the name an import uses → [(that name, file)]
+
+    def made(library: str, options: str) -> Client:
+        base = _base_of(options)
+        return Client(base, True) if library == "ky" else Client(base) if base else everywhere
+
     for file, source in sources:
-        own[file] = {m.group(1): _base_of(shapes._balanced(source, m.end() - 1)) or everywhere
+        own[file] = {m.group(1): made(m.group("library"), shapes._balanced(source, m.end() - 1))
                      for m in _NAMED_CLIENT.finditer(source)}
-        own[file].update({name: base for f, name, base in later if f == file and name in own[file]}, axios=everywhere)
+        own[file].update({name: Client(base) for f, name, base in later if f == file and name in own[file]}, axios=everywhere)
+        if _AXIOS_FOR_ALL.search(source):
+            own[file]["$axios"] = everywhere
         for m in _DEFAULT_EXPORT.finditer(source):
             if m.group("made"):
-                exported[file] = _base_of(shapes._balanced(source, m.end("made") - 1)) or everywhere
+                exported[file] = made(m.group("library"), shapes._balanced(source, m.end("made") - 1))
             elif m.group("name") in own[file]:
                 exported[file] = own[file][m.group("name")]
         place = re.sub(r"(/index)?\.\w+$", "", file)
         places.setdefault(place.rpartition("/")[2], []).append((place, file))
+    # this.$axios of Vue and Nuxt is made in one place, often in the settings, and used in every file.
+    for_all = {found["$axios"] for found in own.values() if "$axios" in found}
+    for found in own.values():
+        found.setdefault("$axios", next(iter(for_all)) if len(for_all) == 1 else Client(_NO_BASE_SHOWN))
 
     def meant(file: str, address: str) -> List[str]:
         """The files an import may mean: './http' is http.ts or http/index.ts beside this file, '@/lib/http' any lib/http."""
@@ -781,18 +817,28 @@ def js_clients(sources: Iterable[Tuple[str, str]]) -> Dict[str, Dict[str, str]]:
     return names
 
 
-def js_calls(source: str, filename: str, clients: Optional[Dict[str, str]] = None) -> List[ApiCall]:
-    clients, calls = clients or {"axios": ""}, []
+def js_calls(source: str, filename: str, clients: Optional[Dict[str, Client]] = None) -> List[ApiCall]:
+    clients, calls = clients or {"axios": Client()}, []
+    declared = Counter(re.findall(r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)", source))
+    constants = {m.group("name"): m.group("url") for m in _CONSTANT.finditer(source) if declared[m.group("name")] == 1}
+
+    def spelled_out(url: str) -> str:
+        """The address with the text of a constant in its place: `${API_URL}/${id}` is /api/orders/${id}."""
+        for _ in range(3):
+            url = re.sub(r"^\$\{\s*([\w$]+)\s*\}", lambda m: constants.get(m.group(1), m.group(0)), url)
+        return _in_one_name(url)
 
     def add(method: str, address: Tuple[str, List[str]], at: int, shape: Optional[shapes.Shape] = None, base: str = "") -> None:
-        url, written = address
+        url, written = spelled_out(address[0]), address[1]
+        named = re.match(r"\$\{\s*[\w$]+\s*\}", address[0])
+        front = re.sub(r"^\$\{[^}]*\}", "", spelled_out(named.group())) if named else ""      # the text of API_URL
         if re.match(r"\w+:", url):
             base = ""                                      # a whole address is asked as it stands
         elif base and url.startswith("${"):
             base = _NO_BASE_SHOWN                          # what stands behind the base cannot be told
         url = f"{base.rstrip('/')}/{url.lstrip('/')}" if base else url
         shape = shape or shapes.Shape(source="the frontend", hidden={"body", "query"})
-        calls.append(ApiCall(method.upper(), _url_path(url), filename, _line(source, at), url, shape, base, written))
+        calls.append(ApiCall(method.upper(), _url_path(url), filename, _line(source, at), url, shape, base or front, written))
 
     for m in _FETCH.finditer(source):
         asked = shapes.arguments_of(source, m.start())
@@ -801,35 +847,34 @@ def js_calls(source: str, filename: str, clients: Optional[Dict[str, str]] = Non
         add(shapes.method_of(asked[1] if len(asked) > 1 else "") if asked else "", address, m.start(),
             shapes.call_shape(source, m.start(), address[0]))
     client = r"(?<![\w$])(?P<client>" + "|".join(sorted(map(re.escape, clients))) + ")"
-    direct = re.compile(client + r"\.(?P<method>" + _METHODS + ")" + _TYPED + r"\(\s*" + _QUOTED, re.DOTALL)
+    direct = re.compile(client + r"\.\$?(?P<method>" + _METHODS + ")" + _TYPED + r"\(\s*" + _QUOTED, re.DOTALL)   # Nuxt has $get too
     for m in direct.finditer(source):
-        asked = shapes.arguments_of(source, m.start())
+        asked, by = shapes.arguments_of(source, m.start()), clients[m.group("client")]
         address = shapes.address_of(asked[0] if asked else "")
         address = address if address[0] else (m.group("url"), [m.group("url")])
-        add(m.group("method"), address, m.start(), shapes.call_shape(source, m.start(), address[0], m.group("method")),
-            clients[m.group("client")])
+        add(m.group("method"), address, m.start(), shapes.call_shape(source, m.start(), address[0], m.group("method"), by.ky), by.base)
     # axios({ url: '/api/items', method: 'POST' })
     blocks = []
     for m in re.finditer(client + r"(?:\.request)?" + _TYPED + r"\(\s*\{", source):
-        block, base = shapes._balanced(source, m.end() - 1), clients[m.group("client")]
+        block, base = shapes._balanced(source, m.end() - 1), clients[m.group("client")].base
         blocks.append(range(m.end() - 1, m.end() + len(block)))
         given = shapes.option(block, "url") or ""
         url, written = shapes.address_of(given)
-        if url and (base or _url_path(url)):
+        if url and (base or _url_path(spelled_out(url))):
             add(shapes.method_of(block), (url, written), m.start(), base=base)
-        elif not _another_server(base):
+        elif not _NAMED_SERVER.match(base):
             calls.append(ApiCall("?", "", filename, _line(source, m.start()), given or f"{m.group('client')}({{...}})"))
     # Generated API clients: client.get({ url: '/api/items' }) and request({ method: 'GET', url: '/api/items' }).
     for m in _CLIENT_CALL.finditer(source):
         found = _URL_OPTION.search(shapes._balanced(source, m.end() - 1))
-        if found and _url_path(found.group("url")):
+        if found and _url_path(spelled_out(found.group("url"))):
             add(m.group(1), (found.group("url"), [found.group("url")]), m.start())
     for m in _METHOD_URL.finditer(source):
-        if _url_path(m.group("url")) and not any(m.start() in block for block in blocks):
+        if _url_path(spelled_out(m.group("url"))) and not any(m.start() in block for block in blocks):
             add(m.group(1), (m.group("url"), [m.group("url")]), m.start())
-    dynamic = r"(?:\bfetch|" + client + r"(?:\.(?:" + _METHODS + "|request))?)" + _TYPED + r"\(\s*(?P<given>[A-Za-z_$][^,)\n]*)"
+    dynamic = r"(?:\bfetch|" + client + r"(?:\.\$?(?:" + _METHODS + "|request))?)" + _TYPED + r"\(\s*(?P<given>[A-Za-z_$\[(][^,)\n]*)"
     for m in re.finditer(dynamic, source):
-        if not _another_server(clients.get(m.group("client"), "")):
+        if not (m.group("client") and _NAMED_SERVER.match(clients[m.group("client")].base)):
             calls.append(ApiCall("?", "", filename, _line(source, m.start()), m.group("given").strip()))
     return calls
 
@@ -840,22 +885,44 @@ _GOES_ON = re.compile(r"[^/](?=\$\{)|/(?=\$\{[^}]*$)")  # the second: a text ins
 
 def _settle_requests(model: AppModel) -> None:
     """Which routes the requests mean that do not say it whole, now that the routes are known: one whose method is given
-    by a name, one that goes on behind its last word, and one to a server with a name of its own or named by a setting."""
+    by a name, one of which only the beginning or the end stands there, one that a server in between passes on, and one
+    to a server with a name of its own or named by a setting."""
     keys, calls = {r.key for r in model.routes}, []
+    routes = {(r.method, _parts(r.path)) for r in model.routes}
+    ends = {(method, "/" + "/".join(parts[k:])) for method, parts in routes for k in range(len(parts))}
 
     def answered(call: ApiCall) -> bool:
         return any(_match((method, call.key[1]), keys) for method in ([call.method] if call.method else _ALL_METHODS))
 
+    def may_be(call: ApiCall) -> bool:
+        """Whether a route fits what the source shows of the address: /api/orders/open fits /api/order${...}, and
+        /shop/orders fits ${SHOP}/orders."""
+        there = ends if call.raw.startswith("${") else keys
+        return call.key in there or call.goes_on and any(m == call.method and _may_become(call.path, path) for m, path in there)
+
+    def passed_on(call: ApiCall) -> ApiCall:
+        """The request without /backend, when it stands in front of every address and no route shows it: the development
+        server or a proxy takes it away. As it stands when no route fits it then either."""
+        front = _bare(_parts(call.base + "/{}"))[:-1]
+        if not front or any(_bare(parts)[:len(front)] == front for _, parts in routes):
+            return call
+        behind = dataclasses.replace(call, path=call.path[len(_url_path(call.base).rstrip("/")):])
+        if not behind.path.strip("/") and not call.goes_on:       # /api/orders by itself is not a request for the start page
+            return call
+        return behind if answered(behind) or may_be(behind) else call
+
     for call in model.calls:
         end = _GOES_ON.search(call.path.split("?", 1)[0])
         if end and not answered(call):
-            shape = dataclasses.replace(call.shape, hidden=call.shape.hidden | {"query"}) if call.shape else None
+            # Nobody can tell which route it means, so what it sends is compared with none.
+            shape = dataclasses.replace(call.shape, body=None, body_type="", hidden=call.shape.hidden | {"body", "query"}) if call.shape else None
             call = dataclasses.replace(call, path=call.path[:end.end()], goes_on=True, shape=shape)
-        known = call.method and not call.elsewhere and not (
-            call.goes_on and any(r.method == call.method and _may_become(call.path, r.path) for r in model.routes))
+        call = passed_on(call) if call.path else call
+        begins = _bare(_parts(call.path + ("/{}" if call.goes_on else "")))[:1]
+        known = call.method and not call.elsewhere and begins != ("{}",) and not may_be(call)      # {}: no word of it is known
         if not call.path or known or answered(call):
             calls.append(call)
-        elif _another_server(call.raw):
+        elif _NAMED_SERVER.match(call.raw):
             model.other_servers += 1
         else:
             calls.append(dataclasses.replace(call, path=""))

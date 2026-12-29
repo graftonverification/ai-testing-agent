@@ -69,6 +69,24 @@ def said(model):
     ("fetch('/api/orders?' + new URLSearchParams(query))", []),
     ("fetch(`/api/refunds${query}`)", [no_route("GET /api/refunds")]),
     ("fetch('/api/orders' + rest, { method: 'DELETE' })", [no_route("DELETE /api/orders")]),
+    # No word of the address is known: a helper that every request goes through.
+    ("fetch(`/api${path}`, { method: 'PATCH' })", [RUN_TIME]),
+    ("fetch(`/api/${path}`, { method: 'PATCH' })", [RUN_TIME]),
+    ("fetch(`/${path}`)", [RUN_TIME]),
+    ("fetch('/')", [no_route("GET /")]),
+    ("fetch(['/api/orders', id].join('/'), { method: 'DELETE' })", [RUN_TIME]),
+    # Where nobody can tell which route it is, what it sends is not compared either.
+    ("fetch(`/api/orders${path}`, { method: 'POST', body: JSON.stringify({ title }) })", []),
+    ("fetch(`/api/orders/${id ? id : 'new'}/lines`, { method: 'POST', body: JSON.stringify({ sku }) })", []),
+    # A question mark inside a value.
+    ("fetch(`/api/orders/${order?.id}`)", []),
+    ("fetch(`/api/orders/${props.orders[0]?.order.id}`)", []),
+    ("fetch(`/api/orders/${order?.id.toString()}`)", []),
+    ("fetch(`/api/orders/${id ?? other}`)", []),
+    ("fetch(`/api/orders/${order?.id}/lines`, { method: 'POST', body: JSON.stringify({ sku }) })", [no_route("POST /api/orders/{id}/lines")]),
+    ("client.post({ url: `/api/orders/${order?.id}/lines` })", [no_route("POST /api/orders/{id}/lines")]),
+    ("fetch(`/api/orders/${order?.id.toString()}/lines`)", [no_route("GET /api/orders/{id}/lines")]),
+    ("fetch(`/api/orders/${order?.id ?? 0}/lines`)", [no_route("GET /api/orders/{id}/lines")]),
     # Put together with a plus.
     ("fetch('/api/orders/' + id)", []),
     ("fetch('/api/orders/' + id + '/items')", [no_route("GET /api/orders/{id}/items")]),
@@ -80,6 +98,8 @@ def said(model):
     ("fetch('/api/orders', { ...options })", []),
     ("fetch(`/api/orders/${id}`, { method: isNew ? 'POST' : 'GET' })", []),
     ("fetch('/api/refunds', options)", [RUN_TIME]),
+    ("fetch('/api/refunds', { ...options })", [RUN_TIME]),
+    ("fetch('/api/refunds', { method: `${verb}` })", [RUN_TIME]),
     ("fetch('/api/refunds', { cache: 'no-store' })", [no_route("GET /api/refunds")]),
     ("fetch('/api/orders', { method: 'POST' as const, body: JSON.stringify({ title }) })", [("wrong_now", NO_PRICE)]),
     ("axios({ method: 'post', url: '/api/refunds' })", [no_route("POST /api/refunds")]),
@@ -88,9 +108,78 @@ def said(model):
     ("fetch('http://localhost:8000/api/refunds')", [no_route("GET /api/refunds")]),
     ("fetch(`https://${HOST}/api/refunds`)", [RUN_TIME]),
     ("fetch('https://shop.example/api/orders', { method: 'POST', body: JSON.stringify({ title }) })", [("likely", NO_PRICE)]),
+    # A machine in the local network, or another container, may be this application.
+    ("fetch('http://192.168.1.20:8000/api/refunds')", [RUN_TIME]),
+    ("fetch('http://backend:8000/api/refunds')", [RUN_TIME]),
+    ("fetch('http://host.docker.internal:8000/api/refunds')", [RUN_TIME]),
+    ("fetch('http://shop.local/api/orders', { method: 'POST', body: JSON.stringify({ title }) })", [("likely", NO_PRICE)]),
+    ("fetch('https://api.shop.example/api/refunds')", []),
+    ("fetch(`https://api.shop.${tld}/api/refunds`)", [RUN_TIME]),
 ])
 def test_a_request_is_wrong_only_when_the_source_shows_it_whole(model, request_, expected):
     assert said(model({"web.ts": f"export const ask = (path) => {request_};\n"})) == expected
+
+
+@pytest.mark.parametrize("route, asked", [("/orders/open", "/api/orders/"), ("/api/orders/open", "/orders/"), ("/orders/open", "/api/v1/orders/")])
+def test_a_server_in_front_may_add_or_take_away_the_word_api(model, route, asked):
+    """Then nobody can tell which route a request goes on to: /api/orders/${...} may be /orders/open."""
+    built = model({"app.py": f"@app.get('{route}')\ndef open_orders(): ...\n",
+                   "web.ts": f"export const ask = (mine) => fetch(`{asked}${{mine ? 'open' : 'late'}}`);\n"})
+    assert said(built) == [RUN_TIME]
+
+
+SHOP = "@app.get('/shop/orders')\ndef orders(): ...\n\n\n@app.post('/shop/orders')\ndef add(new: NewOrder): ...\n"
+
+
+@pytest.mark.parametrize("top, asks, expected", [
+    ("const API_URL = '/shop/orders';", "fetch(`${API_URL}`)", []),
+    ("const API_URL = '/shop/orders';", "fetch(`${API_URL}/${id}`)", [no_route("GET /shop/orders/{id}")]),
+    ("const API_URL: string = '/shop/orders' as const;", "axios.delete(`${API_URL}/${id}`)", [no_route("DELETE /shop/orders/{id}")]),
+    ("const SHOP = '/shop';\nconst API_URL = `${SHOP}/orders`;", "axios({ method: 'delete', url: `${API_URL}` })", [no_route("DELETE /shop/orders")]),
+    ("const API_URL = '/shop/bills';", "client.delete({ url: `${API_URL}` })", [no_route("DELETE /shop/bills")]),
+    ("const API_URL = '/shop/bills';", "request({ method: 'DELETE', url: `${API_URL}` })", [no_route("DELETE /shop/bills")]),
+    ("const API_URL = 'https://api.github.com/user';", "fetch(`${API_URL}/repos`)", []),
+    ("", "fetch('/orders')", [no_route("GET /orders")]),
+    # It can hold something else, or nobody can see what it holds.
+    ("let API_URL = '/shop/orders';", "fetch(`${API_URL}/${id}`)", [RUN_TIME]),
+    ("const API_URL = '/shop/orders';\nexport function other() { const API_URL = '/shop/bills'; }", "fetch(`${API_URL}/${id}`)", [RUN_TIME]),
+    ("import { API_URL } from './settings';", "fetch(`${API_URL}/${id}`)", [RUN_TIME]),
+    ("import { SHOP } from './settings';", "fetch(`${SHOP}/orders`)", [RUN_TIME]),
+    ("import { SHOP } from './settings';", "fetch(`${SHOP}/orders${query}`)", [RUN_TIME]),
+    ("import { SHOP } from './settings';", "fetch(`${SHOP}/bills`)", [no_route("GET /bills")]),
+    ("import { SHOP } from './settings';", "fetch(`${SHOP}/orders`, { method: 'PUT' })", [no_route("PUT /orders")]),
+])
+def test_what_stands_in_front_of_an_address_by_a_name(model, top, asks, expected):
+    assert said(model({"app.py": BACKEND.partition("@app.get")[0] + SHOP, "web.ts": f"{top}\nexport const ask = (id) => {asks};\n"})) == expected
+
+
+@pytest.mark.parametrize("front", ["const http = axios.create({ baseURL: '%s' });", "const BASE = '%s';\nconst http = { get: (path) => 0 };"])
+@pytest.mark.parametrize("path, asks, expected", [
+    ("/backend", "/orders", []), ("/backend/", "/orders/${id}", []), ("http://localhost:8000/backend", "/orders", []), ("/api/backend", "/orders", []),
+    ("/backend", "/orders/${id ? id : 'open'}", []), ("/backend", "/ord${rest}", [RUN_TIME]),
+    ("/backend", "/refunds", [no_route("GET /backend/refunds")]),
+    ("/api/orders", "/refunds", [no_route("GET /api/orders/refunds")]),
+])
+def test_a_word_in_front_that_a_server_in_between_takes_away(model, front, path, asks, expected):
+    """No route shows /backend, and behind it stands an address that a route has: the development server passes it on."""
+    request_ = f"http.get(`{asks}`)" if "axios" in front else f"fetch(`${{BASE}}{asks}`)"
+    if "axios" not in front and path.endswith("/"):
+        asks, request_ = asks[1:], f"fetch(`${{BASE}}{asks[1:]}`)"
+    built = model({"web.ts": f"{front % path}\nexport const ask = (id) => {request_};\n"})
+    assert said(built) == expected
+
+
+@pytest.mark.parametrize("web, asked", [
+    ("const API_URL = '/api/bills';\nexport const all = () => fetch(`${API_URL}`);\n", "GET /api/bills"),
+    ("const http = axios.create({ baseURL: '/api/bills' });\nexport const all = () => http.get('/');\n", "GET /api/bills/")])
+def test_an_address_that_is_gone_is_not_the_start_page(model, web, asked):
+    assert said(model({"app.py": BACKEND + "\n\n@app.get('/')\ndef start(): ...\n", "web.ts": web})) == [no_route(asked)]
+
+
+def test_a_word_in_front_that_a_route_shows_is_a_part_of_the_address(model):
+    built = model({"app.py": BACKEND + "\n\n@app.get('/shop/orders')\ndef shop(): ...\n",
+                   "web.ts": "const http = axios.create({ baseURL: '/shop' });\nexport const ask = (id) => http.get(`/orders/${id}`);\n"})
+    assert said(built) == [no_route("GET /shop/orders/{id}")]
 
 
 @pytest.mark.parametrize("made, asks", [
@@ -104,6 +193,12 @@ def test_a_request_to_another_server_is_left_out_and_counted(model, made, asks):
     built = model({"web.ts": f"{made}\nexport const ask = () => {asks};\n"})
     assert said(built) == [] and built.other_servers == 1 and [c for c in built.calls] == []
     assert "| Frontend API calls | 0, and 1 to other servers, not compared |" in app_audit.render_markdown(app_audit.audit(built))
+
+
+@pytest.mark.parametrize("asks", ["http.get(path)", "http({ url: path })"])
+@pytest.mark.parametrize("base, expected", [("http://localhost:8000/api", [RUN_TIME]), ("https://api.github.com", [])])
+def test_an_address_nobody_can_read_matters_only_on_this_server(model, base, expected, asks):
+    assert said(model({"web.ts": f"const http = axios.create({{ baseURL: '{base}' }});\nexport const ask = (path) => {asks};\n"})) == expected
 
 
 @pytest.mark.parametrize("options, asks, expected", [
@@ -127,6 +222,16 @@ def test_what_a_client_puts_in_front_of_every_address(model, options, asks, expe
     assert said(model({"web.ts": f"const http = axios.create({options});\nexport const ask = (path) => {asks};\n"})) == expected
 
 
+@pytest.mark.parametrize("base, asks, expected", [
+    ("'/api'", "http.get('/orders')", []),
+    ("'/api'", "http.get('/refunds')", [no_route("GET /api/refunds")]),
+    ("settings.api", "http.get('/api/refunds')", [RUN_TIME]),
+])
+def test_a_base_address_that_a_client_gets_later(model, base, asks, expected):
+    web = f"const http = axios.create();\nhttp.defaults.baseURL = {base};\nexport const ask = () => {asks};\n"
+    assert said(model({"web.ts": web})) == expected
+
+
 @pytest.mark.parametrize("set_, asks, expected", [
     ("axios.defaults.baseURL = '/api';", "axios.get('/orders')", []),
     ("axios.defaults.baseURL = '/api';", "axios.create().get('/orders')", []),
@@ -135,6 +240,41 @@ def test_what_a_client_puts_in_front_of_every_address(model, options, asks, expe
 ])
 def test_a_base_address_set_in_one_file_counts_in_all(model, set_, asks, expected):
     assert said(model({"main.ts": f"import axios from 'axios';\n{set_}\n", "web.ts": f"import axios from 'axios';\nexport const ask = () => {asks};\n"})) == expected
+
+
+def test_two_base_addresses_for_one_client_are_none_that_is_known(model):
+    """One for production and one for development, or two frontends in one repository."""
+    built = model({"main.ts": "if (live) axios.defaults.baseURL = 'https://shop.example/api';\nelse axios.defaults.baseURL = 'http://localhost:8000/api';\n",
+                   "web.ts": "export const all = () => axios.get('/orders');\nexport const ask = () => axios.get('/refunds');\n"})
+    assert said(built) == [RUN_TIME] and [c.path for c in built.calls] == ["/orders", ""] and built.other_servers == 0
+
+
+@pytest.mark.parametrize("made, asks, expected", [
+    ("Vue.prototype.$axios = axios;", "this.$axios.get('/api/refunds')", [no_route("GET /api/refunds")]),
+    ("app.config.globalProperties.$axios = axios.create({ baseURL: '/api' });", "this.$axios.get('/refunds')", [no_route("GET /api/refunds")]),
+    ("app.config.globalProperties.$axios = axios.create({ baseURL: '/api' });", "this.$axios.get('/orders')", []),
+    # Nuxt sets it up by its settings.
+    ("export default { modules: ['@nuxtjs/axios'] };", "this.$axios.$get('/api/orders')", []),
+    ("export default { modules: ['@nuxtjs/axios'] };", "this.$axios.$get(address)", [RUN_TIME]),
+    ("export default { modules: ['@nuxtjs/axios'] };", "this.$axios.get('/api/refunds')", [RUN_TIME]),
+])
+def test_the_client_that_every_page_of_an_application_has(model, made, asks, expected):
+    built = model({"main.js": made + "\n", "Orders.vue": f"<script>\nexport default {{ mounted() {{ return {asks}; }} }};\n</script>\n"})
+    assert said(built) == expected and len(built.calls) == 1
+
+
+def test_two_pages_with_a_client_of_the_same_name(model):
+    """A shop and its administration in one repository: which of the two a third file means cannot be told."""
+    page = "app.config.globalProperties.$axios = axios.create({ baseURL: '%s' });\nexport const all = () => app.$axios.get('/orders');\n"
+    built = model({"shop/main.js": page % "/api", "admin/main.js": page % "/api/admin", "both.js": "export const all = () => this.$axios.get('/refunds');\n",
+                   "app.py": BACKEND + "\n\n@app.get('/api/admin/users')\ndef users(): ...\n"})
+    assert sorted(said(built)) == [RUN_TIME, no_route("GET /api/admin/orders")]
+
+
+def test_what_a_client_made_with_ky_sends_is_not_compared(model):
+    web = ("const http = ky.create({ prefixUrl: '/api' });\nexport const add = (title) => http.post('orders', { json: { title } });\n"
+           "export const cancel = (id) => http.post(`orders/${id}/cancel`);\n")
+    assert said(model({"web.ts": web})) == [no_route("POST /api/orders/{id}/cancel")]
 
 
 CLIENTS = {"web/http.ts": "import axios from 'axios';\nexport default axios.create({ baseURL: '/api' });\n",
@@ -154,6 +294,28 @@ def test_a_client_is_known_by_the_file_it_is_taken_from(model, taken, found):
     name = found if isinstance(found, str) else "http"
     built = model({**CLIENTS, "web/orders.ts": f"{taken}\nexport const ask = () => {name}.get('/orders');\n"})
     assert [(c.method, c.path) for c in built.calls] == ([("GET", "/api/orders")] if found else [])
+
+
+def test_a_request_whose_method_is_not_shown_may_call_every_route_of_its_address(model):
+    notes = [f.title for f in app_audit.audit(model({"web.ts": "export const ask = (options) => fetch('/api/orders', options);\n"})).findings]
+    assert notes == ["Nothing in the frontend calls GET /api/orders/{order_id}"]
+
+
+def test_a_value_may_stand_behind_a_word_in_the_route_too(model):
+    built = model({"app.py": "@app.get('/api/files/order-{number}')\ndef file(number: int): ...\n",
+                   "web.ts": "export const ask = (number) => fetch(`/api/files/order-${number}`);\n"})
+    assert said(built) == [] and [c.goes_on for c in built.calls] == [False]
+
+
+def test_one_request_is_read_once(model):
+    built = model({"web.ts": "export const ask = () => axios({ method: 'post', url: '/api/orders', data: { title } });\n"})
+    assert [(c.method, c.path) for c in built.calls] == [("POST", "/api/orders")]
+
+
+def test_the_report_says_when_a_request_may_go_to_another_server(model):
+    web = "const http = axios.create({ baseURL: API });\nexport const add = (title) => http.post('/api/orders', { title });\n"
+    finding = next(f for f in app_audit.audit(model({"web.ts": web})).findings if f.group == "likely")
+    assert finding.title == NO_PRICE and "check that it is this backend" in finding.detail
 
 
 def test_a_request_with_a_body_through_a_client_named_api_is_no_route(model):

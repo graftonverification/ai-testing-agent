@@ -166,6 +166,10 @@ REPAIRED = {
        for parameter, head in (("dry_run: Annotated[bool, Query()] = False", ""), ("owner: Annotated[User, Depends(current_user)] = None", ""),
                                ("lang: Literal['en', 'de'] = 'en'", ""), ("tasks: BackgroundTasks = None", ""),
                                ("channel: Channel = Channel.web", "\n\nclass Channel(str, Enum):\n    web = 'web'\n"))},
+    "the request is taken out, and the list gets a query": (
+        {"app.py": LISTS, "web.ts": "export const all = () => fetch('/api/orders');\nexport const hide = (id) => fetch(`/api/orders/${id}/hide`, { method: 'POST' });\n"},
+        {"app.py": LISTS, "web.ts": "export const all = (query) => fetch(`/api/orders${query}`);\n"},
+        "The frontend calls POST /api/orders/{id}/hide, which no backend route defines"),
     # The query.
     "a comma after the last argument": (_search("axios.get(`/api/search?term=${q}`)"), _search("axios.get(\n  `/api/search?q=${q}`,\n)"), NO_QUERY),
     "the query as parameters of axios": (_search("axios.get(`/api/search?term=${q}`)"), _search("axios.get('/api/search', { params: { q } })"), NO_QUERY),
@@ -232,6 +236,13 @@ STILL_SEEN = {
         _send("{ title }"), _send("{ title }", top="const http = axios.create({ baseURL: '/api' });\n", call="http.post('/orders', %s)"), NO_PRICE),
     "a second file that asks for the same and is read first": (
         _asks("fetch('/api/me/orders');"), {**_asks("fetch('/api/me/orders');"), "about.js": "export const mine = () => fetch('/api/me/orders');\n"}, NO_ROUTE),
+    **{f"the base address of the client is {base} now": (
+        _send("{ title }", top="const http = axios.create({ baseURL: '/api' });\n", call="http.post('/orders', %s)"),
+        _send("{ title }", top=f"const http = axios.create({{ baseURL: {base} }});\n", call="http.post('/orders', %s)"), NO_PRICE)
+       for base in ("import.meta.env.VITE_API_URL", "process.env.API_URL || '/api'")},
+    "another file, and the base address of the client in the settings": (
+        _send("{ title }", top="const http = axios.create({ baseURL: '/api' });\n", call="http.post('/orders', %s)"),
+        {"app.py": _backend(), "orders.ts": "const http = axios.create({ baseURL: API });\nexport const add = (title) => http.post('/orders', { title });\n"}, NO_PRICE),
     "a file with another name": (
         {**_asks("fetch('/api/orders');"), "load.js": "export const load = (page) => fetch(page.address);\n"},
         {**_asks("fetch('/api/orders');"), "read.js": "export const load = (page) => fetch(page.address);\n"},
@@ -249,6 +260,8 @@ def test_a_fault_that_is_written_in_another_way_is_still_the_same(compare, case)
 NO_DELETE = "The frontend calls DELETE /api/orders/{id}, which no backend route defines"
 DELETES = "export const all = () => fetch('/api/orders');\n%sexport const remove = (id%s) => fetch(%s, %s);\n"
 MAY_BE = "An address that can be `/api/orders/{id}` stands in `web.ts`"
+ONE_ORDER = "\n\n@app.get('/api/orders/{order_id}')\ndef order(order_id: int, user=Depends(current_user)):\n    return {}\n"
+NO_TERM = "GET /api/search: the frontend sends the query parameter `term`, which the backend does not read"
 
 
 def _deletes(address, options, top="", more=""):
@@ -259,6 +272,13 @@ OUT_OF_SIGHT = {
     **{f"the method given as {options}": (_deletes("`/api/orders/${id}`", "{ method: 'DELETE' }"), _deletes("`/api/orders/${id}`", options, top, more), NO_DELETE, MAY_BE)
        for options, top, more in (("REMOVE", "const REMOVE = { method: 'DELETE' };\n", ""), ("{ method }", "", ", method = 'DELETE'"),
                                   ("{ method: hard ? 'DELETE' : 'GET' }", "", ", hard"))},
+    "the method out of sight, and another method has a route": (
+        {**_deletes("`/api/orders/${id}`", "{ method: 'DELETE' }"), "app.py": LISTS + ONE_ORDER},
+        {**_deletes("`/api/orders/${id}`", "{ method }", more=", method = 'DELETE'"), "app.py": LISTS + ONE_ORDER}, NO_DELETE, MAY_BE),
+    "the method out of sight, and more behind the address": (
+        _deletes("`/api/orders/${id}`", "{ method: 'DELETE' }"), _deletes("`/api/orders/${id}${rest}`", "options", more=", rest, options"), NO_DELETE, MAY_BE),
+    "the query put behind the address as a whole": (
+        _search("fetch(`/api/search?q=${q}&term=1`)"), _search("fetch(`/api/search${query(q)}`)"), NO_TERM, "The query of GET /api/search"),
     "the address made by a function in the same file": (
         _deletes("`/api/orders/${id}`", "{ method: 'DELETE' }"),
         _deletes("orderUrl(id)", "{ method: 'DELETE' }", top="const orderUrl = (id) => `/api/orders/${id}`;\n"), NO_DELETE, MAY_BE),
@@ -325,6 +345,23 @@ def test_a_fault_that_went_out_of_sight_is_not_called_fixed(compare, case):
 
 def _report(name, statement):
     return f"{FLASK}@app.route('/{name}')\n@login_required\ndef {name}():\n    return db.execute(\"{statement}\", (session['user'],)).fetchall()\n"
+
+
+def test_a_fault_that_was_likely_and_is_certain_now_is_new(compare):
+    client = "const http = axios.create({ baseURL: %s });\n"
+    change = compare(*(_send("{ title }", top=client % base, call="http.post('/orders', %s)") for base in ("API", "'/api'")))
+    assert _titles(change.new) == [NO_PRICE] and not change.ok
+
+
+def test_each_address_is_taken_apart_once(compare):
+    """Each finding is compared with every address in the source: with 400 of both this took six seconds."""
+    routes = "".join(f"@app.post('/api/things{i}')\ndef add{i}():\n    return {{}}\n\n\n" for i in range(60))
+    web = "".join(f"export const add{i} = (query) => fetch(`/api/things{i}${{query}}`, {{ method: 'POST' }});\n" for i in range(60))
+    for function in (app_audit._parts, app_audit._bare):
+        function.cache_clear()
+    change = compare(*[{"app.py": FASTAPI % "" + routes, "web.ts": web}] * 2)
+    assert change.ok and change.unchanged["likely"] == 60
+    assert app_audit._parts.cache_info().misses < 500 and app_audit._bare.cache_info().misses < 500
 
 
 def test_a_new_fault_is_not_an_old_one_from_a_file_that_was_deleted(compare):

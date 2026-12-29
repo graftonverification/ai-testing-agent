@@ -114,7 +114,7 @@ def is_sql(text: str) -> bool:
 
 
 # Where a value stands in a statement. A piece that is put in anywhere else can name a column: WHERE {}, SELECT {}.
-_VALUES = re.compile(r"\b(?:IN|VALUES)\s*\([^()]*\)|(?:[=<>|(]|\bBETWEEN\s+\S+\s+AND\b|\b(?:I?LIKE|LIMIT|OFFSET|BETWEEN)\b)\s*['\"%$:]*\{\}",
+_VALUES = re.compile(r"\b(?:IN|VALUES)\s*\((?:[^()]|\((?![^()]*\bSELECT\b)[^()]*\))*\)|(?:[=<>|(]|\bBETWEEN\s+\S+\s+AND\b|\b(?:I?LIKE|LIMIT|OFFSET|BETWEEN)\b)\s*['\"%$:]*\{\}",
                      re.IGNORECASE)
 
 

@@ -388,12 +388,14 @@ def script(source: str) -> Script:
 
 
 def _in_words(source: str, start: int, page: bool) -> bool:
-    """Whether the quote here is part of the words of a page: Don't, and in a file with an odd one also: Press ` to stop."""
+    """Whether the quote here is part of the words of a page: Don't, ${name}'s, and in a file with an odd one also: Press ` to stop."""
     behind = start - 1
     while page and source[start] == "`" and behind > 0 and source[behind] == " ":
         behind -= 1
     if source[start] == "`" and behind == start - 1:                 # gql`...` is code
         return False
+    if source[start - 1:start] == "}":
+        return True
     return behind >= 0 and source[behind].isalnum() and not _BEFORE_TEXT.search(source, max(0, behind - 12), behind + 1)
 
 
@@ -583,8 +585,8 @@ def address_of(expression: str) -> Tuple[str, List[str]]:
     return whole, texts
 
 
-def call_shape(source: str, call_start: int, url: str, axios_method: str = "") -> Shape:
-    """What one fetch(...) or axios.<method>(...) call sends."""
+def call_shape(source: str, call_start: int, url: str, axios_method: str = "", ky: bool = False) -> Shape:
+    """What one fetch(...) or axios.<method>(...) call sends. Of a client made with ky, only what the address says."""
     shape = Shape(source="the frontend")
     query = url.split("?", 1)[1].split("#", 1)[0] if "?" in url else ""
     if query and not query.startswith("${"):
@@ -596,7 +598,7 @@ def call_shape(source: str, call_start: int, url: str, axios_method: str = "") -
     paren = source.find("(", call_start)
     call = _balanced(source, paren) if paren != -1 else ""
     first = re.match(r"\(\s*(['\"`])(?:\\.|(?!\1)[^\\])*\1\s*", call, re.DOTALL)
-    if not first:
+    if not first or ky:
         shape.hidden |= {"body", "query"}
         return shape
     if call[first.end()] not in ",)":                # fetch("/orders?" + parameters)
@@ -635,11 +637,15 @@ def call_shape(source: str, call_start: int, url: str, axios_method: str = "") -
             if keys is None or spread or "body" in keys:
                 shape.hidden.add("body")
     if variable:
-        # The nearest earlier declaration of that name with a type: (req: NewOrder) or const req: NewOrder
-        before = source[max(0, call_start - 1500):call_start]
-        typed = re.findall(r"\b" + re.escape(variable) + r"\s*:\s*([A-Z]\w*)\b(?!\s*[<\[.(])", before)
-        if typed:
-            shape.body_type = typed[-1]
+        # The type that the nearest earlier declaration of that name gives it: (req: NewOrder) or const req: NewOrder.
+        # One without a type counts too: req =>, ({ req }) =>, const { req } =, function add(req). Otherwise this would be
+        # the type of another function's argument.
+        name = r"(?<![\w$.])" + re.escape(variable)
+        declared = (name + r"\s*(?:\??\s*:\s*(?P<type>[^,;)=\n]*)|(?:[^(){};=]*\}\s*)?=(?!=)|(?:[,}][^()]*)?\)\s*(?::[^=;{}]*)?=>)"
+                    r"|\bfunction\b[^()]*\([^()]*" + name + r"\s*[,)]")
+        types = [m.group("type") or "" for m in re.finditer(declared, source[max(0, call_start - 1500):call_start])]
+        if types and re.fullmatch(r"[A-Z]\w*", types[-1].strip()):
+            shape.body_type = types[-1].strip()
     if literal:
         keys, spread = object_keys(literal)
         if keys is not None:

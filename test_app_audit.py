@@ -255,6 +255,32 @@ def test_a_router_keeps_its_prefix_under_any_name(tmp_path, main, first, second,
     assert model.loose_addresses == {}, "a prefix that a route uses is not an address of its own"
 
 
+def test_a_comment_does_not_move_the_lines_below_it(tmp_path):
+    (tmp_path / "schema.sql").write_text("/* Orders.\n   Kept for ten years. */\nCREATE TABLE orders (\n  title TEXT -- the buyer's words\n);\nCREATE TABLE bills (title TEXT);\n")
+    assert [(t.name, t.line) for t in app_audit.build_model(str(tmp_path)).tables] == [("orders", 3), ("bills", 6)]
+
+
+@pytest.mark.parametrize("own, given, path", [
+    ("'/orders'", "'/api/orders'", "/api/orders/<int:order_id>"), ("'/orders'", None, "/orders/<int:order_id>"), (None, "'/api/orders'", "/api/orders/<int:order_id>")])
+def test_flask_takes_the_prefix_of_the_registration_in_place_of_the_blueprints_own(tmp_path, own, given, path):
+    (tmp_path / "orders.py").write_text("from flask import Blueprint\nbp = Blueprint('orders', __name__" + (f", url_prefix={own}" if own else "") + ")\n"
+                                        "@bp.route('/<int:order_id>')\ndef order(order_id): ...\n")
+    (tmp_path / "app.py").write_text("from flask import Flask\nfrom orders import bp\napp = Flask(__name__)\n"
+                                     "app.register_blueprint(bp" + (f", url_prefix={given}" if given else "") + ")\n")
+    assert [r.path for r in app_audit.build_model(str(tmp_path)).routes] == [path]
+
+
+def test_two_modules_with_one_name_are_two_routers(tmp_path):
+    files = {"app/shop/orders.py": "from fastapi import APIRouter\nrouter = APIRouter()\n@router.get('/open')\ndef open_orders(): ...\n",
+             "app/admin/orders.py": "from fastapi import APIRouter\nrouter = APIRouter()\n@router.get('/late')\ndef late_orders(): ...\n",
+             "app/main.py": "from fastapi import FastAPI\nfrom .admin.orders import router as admin\nfrom .shop.orders import router as shop\n"
+                            "app = FastAPI()\napp.include_router(shop, prefix='/shop')\napp.include_router(admin, prefix='/admin')\n"}
+    for name, text in files.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(text)
+    assert sorted(r.path for r in app_audit.build_model(str(tmp_path)).routes) == ["/admin/late", "/shop/open"]
+
+
 @pytest.mark.parametrize("text, tables", [
     ("CREATE TABLE a (id INT);\n-- %s\nCREATE TABLE b (id INT);\n" % mark, 1) for mark in
     ("Down", "==== DOWN ====", "Down Migration", "rollback:", "+goose Down", " + migrate down", "migrate:down", "Rollback\n-- takes it away again")

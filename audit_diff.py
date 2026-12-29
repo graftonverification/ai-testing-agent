@@ -143,7 +143,7 @@ def sights(model, names: Iterable[str]) -> Sights:
             here = calls.get(bare(path), [])
             seen = ([r.file for r in routes.get((method, bare(path)), [])] if kind == "route" else
                     [c.file for c in here if c.method == method] + [_ANY + c.file for c in here])
-            return (seen, *app_audit.written_for(model, path))
+            return (seen, *app_audit.written_for(model, method, path))
         if kind in ("rows", "handler"):
             path, _, table = path.rpartition(" ") if kind == "rows" else (path, "", "")
             done = [r for r in routes.get((method, bare(path)), []) if r.data]
@@ -226,9 +226,12 @@ def _alike(old: dict, new: dict) -> bool:
 
 def _moved(old: dict, new: dict, now: Sights, root: str) -> bool:
     """Whether two findings that say the same, of two files, are one."""
-    if _key(old)[:2] != _key(new)[:2] or not _alike(old, new):
+    weaker = _ORDER.get(new["group"], 3) - _ORDER.get(old["group"], 3)     # 1: likely now, for its server is in a setting now
+    if _key(old)[1] != _key(new)[1] or weaker < 0 or not _alike(old, new):
         return False
     file, shared = without_line(old["where"]), _things(old) & _things(new)
+    if weaker and file == without_line(new["where"]):
+        return True
     if not shared:
         return file != "" and not os.path.lexists(os.path.join(root, file))
     if all(name.startswith("call ") for name in shared):
