@@ -134,6 +134,22 @@ requirements check matches wording with fixed patterns, so it covers four kinds 
 statement and has not been tried on a real requirements document. Model-proposed links are measured on nine made-up requirements only, with one small
 model; a stronger model has not been tried.
 
+Known limits of the frontend requests: an address and a route count as the same only if both
+have a fixed word, or both a value, in the same place. So the audit calls these "wrong now",
+although a route answers them: `/api/settings/theme` with `GET /api/settings/{key}`,
+`/api/${area}/orders` with `GET /api/admin/orders`, and `/reports/${id}.pdf` with
+`GET /reports/{name}`. None of our own projects has such a request.
+
+These also give a false "wrong now", because the audit does not know what answers the request: a
+file in `public/` such as `/config.json`, a route of Next.js itself (`app/api/session/route.ts`),
+Express routes written as `app.route('/things').get(...)`, and a FastAPI router whose prefix is
+put together (`prefix=f"{API}/orders"`). So does a body in camelCase that Pydantic renames
+(`alias_generator=to_camel`).
+
+The requests of a client that is handed on through an index file (`export { api } from './http'`)
+are not read. In the database, a table that gets a new name with `ALTER TABLE ... RENAME TO` is
+known by its old name.
+
 Go beyond route decorators: which handler reads and writes which data, which checks run
 before it, what it returns on each path. Store this as a model the later stages query, so a
 finding can say "this endpoint changes orders without checking ownership" and point to the
@@ -191,9 +207,9 @@ the interface is also refused by the server.
 ### Stage 8: every change (first version done)
 
 Built (`audit_diff.py`): `audit --save FILE` stores an audit's findings; `audit --baseline
-FILE` reports only what changed since then (new, fixed, and a count of the rest) and fails
-only for a new fault. `docs/audit-on-pull-requests.md` shows how to run it in GitHub
-Actions.
+FILE` reports only what changed since then (new, fixed, and a count of the rest). It fails for
+a new fault, and when it could not read all that the earlier audit read.
+`docs/audit-on-pull-requests.md` shows how to run it in GitHub Actions.
 
 Still to do: it compares audit findings only. Tests that no longer validate and
 requirements that lost test coverage are not compared yet, and the workflow example has not

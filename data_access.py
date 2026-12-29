@@ -14,30 +14,50 @@ reported as "not examined", never as "clean".
 from __future__ import annotations
 
 import ast
+import functools
+import hashlib
 import re
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Optional, Set, Tuple
+from typing import Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
 MAX_DEPTH = 4
 GUARD = "(a call that looks like a permission check)"
 # Functions whose name says they decide whether the caller may proceed.
 GUARD_CALL = re.compile(r"owner|permission|authori[sz]e|allowed|can_|has_access|check_access|ensure_|forbid", re.IGNORECASE)
 
-_SQL_START = r"^\s*(SELECT\b.+?\bFROM\b|INSERT\s+INTO\b|UPDATE\s+[\w.\"`]+\s+SET\b|DELETE\s+FROM\b)"
+_INTO = r"(?:INSERT(?:\s+OR\s+\w+|\s+IGNORE)?|REPLACE)\s+INTO\b"
+_CTE = r"[\"`]?(\w+)[\"`]?\s*(?:\([^()]*\)\s*)?AS\s*(?:(?:NOT\s+)?MATERIALIZED\s*)?\("      # WITH mine AS (SELECT ...)
+_SQL_START = (r"^\s*(SELECT\b.+?\bFROM\b|" + _INTO + r"|UPDATE\s+(?:ONLY\s+)?[\w.\"`]+(?:\s+(?:AS\s+)?\w+)?\s+SET\b"
+              r"|DELETE\s+FROM\b|WITH\s+(?:RECURSIVE\s+)?" + _CTE + ")")
 # Text counts as SQL when its keywords are in capitals, or (any case) when it is handed
 # straight to a call that runs SQL. "Select a file from the list" is neither.
 _IS_SQL = re.compile(_SQL_START, re.DOTALL)
 _IS_SQL_ANY_CASE = re.compile(_SQL_START, re.IGNORECASE | re.DOTALL)
+_SQL_WORD = re.compile(r"\s*(?:\Z|(?:SELECT|INSERT|REPLACE|UPDATE|DELETE|WITH)\b)", re.IGNORECASE)
 _RUNS_SQL = {"execute", "executemany", "executescript", "text", "fetch", "fetchrow", "fetchval",
              "fetch_all", "fetch_one", "read_sql", "read_sql_query", "raw", "exec_driver_sql"}
+# Statements that touch no row of a table by themselves. Running one hides nothing.
+_TOUCHES_NO_ROW = re.compile(
+    r"\s*(?:BEGIN|START|COMMIT|END|ROLLBACK|SAVEPOINT|RELEASE|PRAGMA|SET|RESET|SHOW|USE|VACUUM|ANALYZE|REINDEX|LOCK|LISTEN|"
+    r"NOTIFY|CREATE|ALTER|DROP|GRANT|REVOKE|COMMENT|ATTACH|DETACH|SELECT(?!.*\bFROM\b))\b", re.IGNORECASE | re.DOTALL)
 _IDENT = r"[\"`\[]?([A-Za-z_][\w]*)[\"`\]]?"
-_INSERT = re.compile(r"INSERT\s+INTO\s+(?:\w+\.)?" + _IDENT + r"\s*(?:\(([^)]*)\))?", re.IGNORECASE)
-_UPDATE = re.compile(r"UPDATE\s+(?:\w+\.)?" + _IDENT + r"\s+SET\b(.*?)(?:\bWHERE\b(.*))?$", re.IGNORECASE | re.DOTALL)
+_INSERT = re.compile(_INTO + r"\s*(?:\w+\.)?" + _IDENT + r"\s*(?:\(([^)]*)\))?", re.IGNORECASE)
+_UPDATE = re.compile(r"UPDATE\s+(?:ONLY\s+)?(?:\w+\.)?" + _IDENT + r"(?:\s+(?:AS\s+)?\w+)?\s+SET\b(.*?)(?:\bWHERE\b(.*))?$",
+                     re.IGNORECASE | re.DOTALL)
 _DELETE = re.compile(r"DELETE\s+FROM\s+(?:\w+\.)?" + _IDENT + r"(?:.*?\bWHERE\b(.*))?$", re.IGNORECASE | re.DOTALL)
 _FROM = re.compile(r"\b(?:FROM|JOIN)\s+(?:\w+\.)?" + _IDENT, re.IGNORECASE)
 _WHERE = re.compile(r"\bWHERE\b(.*?)(?:\bGROUP\s+BY\b|\bORDER\s+BY\b|\bLIMIT\b|\bRETURNING\b|$)", re.IGNORECASE | re.DOTALL)
 _COMPARED = re.compile(r"(?:\b\w+\.)?\b([A-Za-z_]\w*)\s*(?:=|!=|<>|<=|>=|<|>|\bIN\b|\bLIKE\b|\bIS\b|\bBETWEEN\b)", re.IGNORECASE)
 _SQL_WORDS = {"and", "or", "not", "null", "true", "false", "where", "select", "from", "set", "in", "is", "like"}
+
+# Calls that run a statement, and the ORM's own words for building one: db.execute(select(Item)).
+_RUNS_STATEMENT = _RUNS_SQL - {"text", "fetch", "raw"}
+_BUILDS_STATEMENT = {"select", "insert", "update", "delete", "query", "select_from"}
+
+# What a project calls the thing that asks for the rows of a table: orderRepository, OrderModel.
+_KEEPERS = ("", "model", "table", "repo", "repository", "dao", "store", "entity", "collection", "schema", "manager", "service")
+# url_for("orders"), render("orders"): the name of a page.
+PAGES = {"url_for", "redirect", "render", "render_template", "reverse"}
 
 _ORM_READ = {"query", "select", "select_from", "get", "scalars", "get_or_404"}
 _ORM_WRITE = {"add", "merge", "insert", "update", "delete", "add_all"}
@@ -56,6 +76,7 @@ class DataAccess:
     from_parameter: bool = False                       # one of them is a parameter of the function
     sql: bool = True                                   # False for ORM calls
     single_table: bool = True
+    statement: str = ""                                # mark() of the SQL text, "" for ORM calls
 
 
 @dataclass
@@ -66,9 +87,40 @@ class HandlerData:
     # A column that is only selected or assigned has not been checked.
     checked: Set[str] = field(default_factory=set)
     functions_followed: int = 0
+    # Places, as (file, line), where the database is asked something this reader could not follow: the
+    # statement or a part of it is kept elsewhere, two functions share the name that is called, or it is too many
+    # calls away.
+    unreadable: Set[Tuple[str, int]] = field(default_factory=set)
+    words: Set[str] = field(default_factory=set)       # the names in the code itself, and texts of one word
+
+    def speaks_of(self, table: str) -> bool:
+        """Whether the code names this table or its model: orders, Order, orderRepository, knex("orders")."""
+        whole, said = table.lower().replace("_", ""), {word.lower().replace("_", "") for word in self.words}
+        one = {re.sub(ending, "", whole) for ending in ("s$", "es$")} | {re.sub("ies$", "y", whole), whole, whole + "s"}
+        return any(name + kind in said for name in one for kind in _KEEPERS)
 
 
 # ── SQL text ──────────────────────────────────────────────────────────────────
+
+
+def mark(text: str) -> str:
+    """A short name for one statement, the same however it is spaced and with or without its last `;`."""
+    even = " ".join(text.split()).rstrip("; ")
+    return "sql " + hashlib.sha256(even.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def is_sql(text: str) -> bool:
+    return bool(_IS_SQL_ANY_CASE.match(text))
+
+
+# Where a value stands in a statement. A piece that is put in anywhere else can name a column: WHERE {}, SELECT {}.
+_VALUES = re.compile(r"\b(?:IN|VALUES)\s*\((?:[^()]|\((?![^()]*\bSELECT\b)[^()]*\))*\)|(?:[=<>|(]|\bBETWEEN\s+\S+\s+AND\b|\b(?:I?LIKE|LIMIT|OFFSET|BETWEEN)\b)\s*['\"%$:]*\{\}",
+                     re.IGNORECASE)
+
+
+def is_open(statement: str) -> bool:
+    """Whether a part of a statement that can name a column is only put in when it runs, as {} shows it."""
+    return "{}" in _VALUES.sub(" ", statement)
 
 
 def _compared(clause: str) -> List[str]:
@@ -79,13 +131,34 @@ def _compared(clause: str) -> List[str]:
     return found
 
 
+def _parts_of_with(flat: str) -> Tuple[Set[str], List[str]]:
+    """WITH mine AS (SELECT ...) SELECT ...: the names it gives, and every statement in it."""
+    names, statements, at = set(), [], re.match(r"WITH\s+(?:RECURSIVE\s+)?", flat, re.IGNORECASE).end()  # type: ignore[union-attr]
+    while True:
+        head = re.compile(_CTE, re.IGNORECASE).match(flat, at)
+        if head is None:
+            break
+        depth, end = 1, head.end()
+        while depth and end < len(flat):
+            depth += (flat[end] == "(") - (flat[end] == ")")
+            end += 1
+        names.add(head.group(1).lower())
+        statements.append(flat[head.end():end - 1].strip())
+        at = re.compile(r"\s*,?\s*").match(flat, end).end()                                      # type: ignore[union-attr]
+    return names, statements + [flat[at:]]
+
+
 def parse_sql(text: str, file: str = "", line: int = 0, built: bool = False) -> List[DataAccess]:
     """The tables one SQL statement touches. Empty when the text is not SQL."""
     if not _IS_SQL_ANY_CASE.match(text):
         return []
     flat = " ".join(text.split())
     head = flat.split(None, 1)[0].upper()
-    if head == "INSERT":
+    if head == "WITH":
+        names, statements = _parts_of_with(flat)
+        return [access for statement in statements for access in parse_sql(statement, file, line, built)
+                if access.table.lower() not in names]
+    if head in ("INSERT", "REPLACE"):
         m = _INSERT.search(flat)
         if not m:
             return []
@@ -118,33 +191,75 @@ def parse_sql(text: str, file: str = "", line: int = 0, built: bool = False) -> 
                        single_table=len(tables) == 1) for t in tables]
 
 
-def _sql_text(node: ast.AST, any_case: bool = False) -> Optional[Tuple[str, bool, List[ast.AST]]]:
-    """(text, built from values) when this expression is SQL text, else None."""
-    _IS_SQL = _IS_SQL_ANY_CASE if any_case else globals()["_IS_SQL"]
+def _piece(node: ast.AST) -> Optional[Tuple[str, List[ast.AST]]]:
+    """A text with {} where a value is inserted, and those values. None for anything but a text."""
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return (node.value, False, []) if _IS_SQL.match(node.value) else None
+        return node.value, []
     if isinstance(node, ast.JoinedStr):
-        parts, inserted = [], []
-        for value in node.values:
-            if isinstance(value, ast.Constant) and isinstance(value.value, str):
-                parts.append(value.value)
-            else:
-                parts.append("{}")
-                inserted.append(value)
-        text = "".join(parts)
-        return (text, bool(inserted), inserted) if _IS_SQL.match(text) else None
-    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mod)):
-        left = _sql_text(node.left, any_case)
-        if left is None:
-            return None
-        right = _sql_text(node.right, any_case) if isinstance(node.op, ast.Add) else None
-        if isinstance(node.op, ast.Add) and isinstance(node.right, ast.Constant) and isinstance(node.right.value, str):
-            return left[0] + node.right.value, left[1], left[2]  # two literals joined: not built from values
-        return left[0] + (right[0] if right else " {}"), True, left[2] + [node.right]
-    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "format"):
-        inner = _sql_text(node.func.value, any_case)
-        return (inner[0], True, inner[2] + list(node.args) + [k.value for k in node.keywords]) if inner else None
+        fixed = [isinstance(part, ast.Constant) and isinstance(part.value, str) for part in node.values]
+        return ("".join(part.value if known else "{}" for part, known in zip(node.values, fixed)),    # type: ignore[attr-defined]
+                [part for part, known in zip(node.values, fixed) if not known])
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "format":
+        inner = _piece(node.func.value)
+        return (inner[0], inner[1] + list(node.args) + [k.value for k in node.keywords]) if inner else None
     return None
+
+
+def _joined(node: ast.AST) -> List[Tuple[ast.AST, bool]]:
+    """What an expression joins with + and %, in order, each with whether + stands before it. A long sum is not
+    a deep one: it is taken apart without calling this again for every piece."""
+    pieces = []
+    while isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mod)):
+        pieces.append((node.right, isinstance(node.op, ast.Add)))
+        node = node.left
+    return [(node, True), *reversed(pieces)]
+
+
+def _sql_text(node: ast.AST, any_case: bool = False) -> Optional[Tuple[str, bool, List[ast.AST]]]:
+    """(text, built from values, the values) when this expression is SQL text, else None."""
+    if not isinstance(node, (ast.Constant, ast.JoinedStr, ast.BinOp, ast.Call)):
+        return None
+    if not hasattr(node, "sql_text"):          # it is asked for several times, and again for every part of a sum
+        node.sql_text = _put_together(node)    # type: ignore[attr-defined]
+    whole = node.sql_text                      # type: ignore[attr-defined]
+    return whole if whole and (any_case or _IS_SQL.match(whole[0])) else None
+
+
+def _put_together(node: ast.AST) -> Optional[Tuple[str, bool, List[ast.AST]]]:
+    pieces = _joined(node)
+    first = _piece(pieces[0][0])
+    text, built, inserted = [], False, []
+    for part, joined in pieces if first and _SQL_WORD.match(first[0]) else []:
+        piece = _piece(part) if joined else None
+        text.append(piece[0] if piece else " {}")
+        built = built or piece is None or bool(piece[1])
+        inserted += piece[1] if piece else [part]
+    whole = "".join(text)
+    if _IS_SQL_ANY_CASE.match(whole):
+        return whole, built, inserted
+    while isinstance(node, ast.BinOp):         # then nor is the beginning of it
+        node = node.left
+        node.sql_text = None                   # type: ignore[attr-defined]
+    return None
+
+
+def texts(tree: ast.AST, without: Iterable[ast.AST] = ()) -> Iterator[str]:
+    """Every text in Python source, with {} where a value is inserted. A statement put together from
+    several pieces is one text, the same one that is read when a handler runs it."""
+    stack, left_out = [tree], {id(node) for node in without}
+    while stack:
+        node = stack.pop()
+        if id(node) in left_out:
+            continue
+        sql = _sql_text(node, any_case=True)
+        piece = None if sql or isinstance(node, ast.Call) else _piece(node)
+        if sql is not None or piece is not None:
+            yield (sql or piece)[0]            # type: ignore[index]
+            stack += (sql or piece)[-1]        # type: ignore[index]
+        elif isinstance(node, ast.BinOp):
+            stack += [part for part, _ in _joined(node)] if isinstance(node.op, (ast.Add, ast.Mod)) else [node.left, node.right]
+        else:
+            stack.extend(ast.iter_child_nodes(node))
 
 
 # ── Following a handler ───────────────────────────────────────────────────────
@@ -158,12 +273,35 @@ def _last(node: ast.AST) -> str:
     return ""
 
 
-FunctionIndex = Dict[str, List[Tuple[str, ast.AST]]]
+class FunctionIndex(Dict[str, List[Tuple[str, ast.AST]]]):
+    """Every function and method in the project, by name."""
+
+    @functools.cached_property
+    def asking(self) -> Set[str]:
+        """The names of functions that ask the database something, themselves or through one they call."""
+        callers: Dict[str, Set[str]] = {}
+        found: List[str] = []
+        for name, functions in self.items():
+            for _, func in functions:
+                variables = _model_variables(func)
+                for node in ast.walk(func):
+                    if _sql_text(node) is not None or (isinstance(node, ast.Call) and (
+                            _runs_statement(node) or _orm_accesses(node, "", variables)
+                            or (isinstance(node.func, ast.Name) and node.func.id in _BUILDS_STATEMENT))):
+                        found.append(name)
+                    elif isinstance(node, ast.Call):
+                        callers.setdefault(_last(node.func), set()).add(name)
+        asking: Set[str] = set()
+        while found:
+            name = found.pop()
+            if name not in asking:
+                asking.add(name)
+                found += callers.get(name, ())
+        return asking
 
 
 def index_functions(trees: Iterable[Tuple[str, ast.AST]]) -> FunctionIndex:
-    """Every function and method in the project, by name."""
-    index: FunctionIndex = {}
+    index = FunctionIndex()
     for file, tree in trees:
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -200,9 +338,24 @@ def _model_variables(func: ast.AST) -> Dict[str, str]:
     return found
 
 
+def _queried(node: ast.AST) -> str:
+    """The model class a query starts from: Order.query.filter_by(id=1) → Order."""
+    while isinstance(node, (ast.Call, ast.Attribute)):
+        if isinstance(node, ast.Attribute) and node.attr == "query" and _last(node.value)[:1].isupper():
+            return _last(node.value)
+        node = node.func if isinstance(node, ast.Call) else node.value
+    return ""
+
+
 def _orm_accesses(call: ast.Call, file: str, variables: Optional[Dict[str, str]] = None) -> List[DataAccess]:
     method = _last(call.func)
     out = []
+    if isinstance(call.func, ast.Attribute) and _queried(call.func.value):          # Order.query.get(id)
+        model, start = _queried(call.func.value), call.func.value
+        if method in ("update", "delete"):
+            out.append(DataAccess("write", model, file, call.lineno, sql=False))
+        elif isinstance(start, ast.Attribute) and start.attr == "query":            # once for the whole chain
+            out.append(DataAccess("read", model, file, call.lineno, sql=False))
     if method in _ORM_READ or method in _ORM_WRITE:
         kind = "write" if method in _ORM_WRITE else "read"
         for arg in call.args:
@@ -213,6 +366,48 @@ def _orm_accesses(call: ast.Call, file: str, variables: Optional[Dict[str, str]]
             if name[:1].isupper():   # a model class by convention
                 out.append(DataAccess(kind, name, file, call.lineno, sql=False))
     return out
+
+
+def _runs_statement(call: ast.Call) -> bool:
+    """True for db.execute(...) and conn.fetch(...). A fetch(...) that is called on nothing may be anything."""
+    name = _last(call.func)
+    return name in _RUNS_STATEMENT or (name in ("fetch", "raw") and isinstance(call.func, ast.Attribute))
+
+
+def _looks_up_a_key(call: ast.Call) -> bool:
+    """True for session.get("user_id"): a value kept under a fixed name, not a row of the database."""
+    return (_last(call.func) in ("get", "pop", "setdefault") and bool(call.args)
+            and isinstance(call.args[0], ast.Constant) and isinstance(call.args[0].value, str))
+
+
+def _touches_no_row(node: ast.AST) -> bool:
+    """True for "BEGIN", "SELECT 1" and "SET LOCAL role = " + role. A SELECT that is put together may go on with FROM."""
+    first = _piece(_joined(node)[0][0])
+    return bool(first and _TOUCHES_NO_ROW.match(first[0])) and (
+        isinstance(node, ast.Constant) or not first[0].lstrip()[:6].upper() == "SELECT")          # type: ignore[index]
+
+
+def _statement_run(node: ast.AST, assigned: Dict[str, List[ast.AST]], index: FunctionIndex) -> Optional[List[ast.AST]]:
+    """The SQL texts a call may run, when it can be read what it runs: a text, an ORM query, or a function of
+    the project that makes it, which is followed like any other. None when that cannot be read."""
+    look, seen, found, texts_run = [node], set(), False, []
+    while look:
+        node = look.pop()
+        found = found or _touches_no_row(node)
+        for part in ast.walk(node):
+            name = _last(part.func) if isinstance(part, ast.Call) else ""
+            if _sql_text(part, any_case=True) is not None:
+                texts_run.append(part)
+            found = found or name in _BUILDS_STATEMENT or bool(_queried(part)) or (
+                name in index.asking and len(index[name]) == 1)
+        if isinstance(node, ast.Call) and _last(node.func) == "text":
+            look += node.args                                # db.execute(text(query))
+        while isinstance(node, (ast.Call, ast.Attribute)):   # query.where(...).limit(5) starts from query
+            node = node.func if isinstance(node, ast.Call) else node.value
+        if isinstance(node, ast.Name) and node.id not in seen:
+            seen.add(node.id)                                # query = select(Item); query = query.where(...)
+            look += assigned.get(node.id, [])
+    return texts_run if found or texts_run else None
 
 
 def _walk_own(func: ast.AST):
@@ -230,7 +425,11 @@ def handler_data(func: ast.AST, file: str, index: FunctionIndex) -> HandlerData:
     seen: Set[int] = set()
 
     def visit(node: ast.AST, where: str, depth: int) -> None:
-        if id(node) in seen or depth > MAX_DEPTH:
+        if id(node) in seen:
+            return
+        if depth > MAX_DEPTH:
+            if getattr(node, "name", "") in index.asking:
+                data.unreadable.add((where, node.lineno))
             return
         seen.add(id(node))
         data.functions_followed += 1
@@ -242,13 +441,24 @@ def handler_data(func: ast.AST, file: str, index: FunctionIndex) -> HandlerData:
         def record(sql, line) -> None:
             names = sorted({n.id for expr in sql[2] for n in ast.walk(expr) if isinstance(n, ast.Name)})
             found = parse_sql(sql[0], where, line, sql[1])
+            if is_open(sql[0]):
+                data.unreadable.add((where, line))
             for access in found:
                 access.inserted = names
                 access.from_parameter = bool(params & set(names))
+                access.statement = mark(sql[0])
                 data.names.update(access.filters)
                 data.checked.update(access.filters)
             data.accesses.extend(found)
         nodes = sorted(_walk_own(node), key=lambda n: (getattr(n, "lineno", 0), getattr(n, "col_offset", 0)))
+        assigned: Dict[str, List[ast.AST]] = {}
+        pages = {id(arg) for n in nodes if isinstance(n, ast.Call) and _last(n.func) in PAGES for arg in n.args}
+        data.words |= {word for n in nodes if id(n) not in pages for word in (
+            _last(n), n.value if isinstance(n, ast.Constant) and isinstance(n.value, str) else "") if word.isidentifier()}
+        for n in nodes:
+            target = n.targets[0] if isinstance(n, ast.Assign) and len(n.targets) == 1 else getattr(n, "target", None)
+            if isinstance(target, ast.Name) and isinstance(n, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and n.value:
+                assigned.setdefault(target.id, []).append(n.value)
         for child in nodes:
             if isinstance(child, ast.Name):
                 data.names.add(child.id)
@@ -281,6 +491,14 @@ def handler_data(func: ast.AST, file: str, index: FunctionIndex) -> HandlerData:
                     for sub in ast.walk(child.args[0]):
                         consumed.add(id(sub))
                     record(direct, child.lineno)
+                elif _runs_statement(child):
+                    run = _statement_run(child.args[0], assigned, index)
+                    if run is None:
+                        data.unreadable.add((where, child.lineno))
+                    for part in run or []:           # sql = "select id from orders"; db.execute(sql)
+                        if id(part) not in consumed:
+                            consumed.update(id(sub) for sub in ast.walk(part))
+                            record(_sql_text(part, any_case=True), part.lineno)
             if isinstance(child, (ast.Constant, ast.JoinedStr, ast.BinOp, ast.Call)) and id(child) not in consumed:
                 sql = _sql_text(child)
                 if sql is not None:
@@ -300,6 +518,8 @@ def handler_data(func: ast.AST, file: str, index: FunctionIndex) -> HandlerData:
                 # Follow a call only when the project defines exactly one function of that name.
                 if len(targets) == 1 and targets[0][1] is not node:
                     visit(targets[0][1], targets[0][0], depth + 1)
+                elif len(targets) > 1 and name in index.asking and not _looks_up_a_key(child):
+                    data.unreadable.add((where, child.lineno))
 
     visit(func, file, 0)
     return data

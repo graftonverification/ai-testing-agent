@@ -134,7 +134,8 @@ python cli.py validate tests/                  # does each test fail when the re
   wrong one. A test that still passes does not check the response it gets. It covers tests
   that call the system through the `requests` library.
 
-Both exit 1 when they find gaps. `docs/ROADMAP.md` says where this is going.
+Both exit 1 when they find gaps. `trace` exits 3 when it finds none but could not read a test
+file. `docs/ROADMAP.md` says where this is going.
 
 ### Audit an application's source
 
@@ -144,8 +145,9 @@ python cli.py audit examples/audit-demo    # a small sample with planted problem
 ```
 
 `audit` reads the source and needs no model and no running application. It finds backend
-routes (FastAPI, Flask, Express), frontend requests (`fetch`, `axios`), OpenAPI specs and
-database tables (SQL `CREATE TABLE` in `.sql` files or Python strings, SQLAlchemy models), then reports where they disagree:
+routes (FastAPI, Flask, Express), frontend requests (`fetch`, `axios` and what is made with
+`axios.create` or `ky.create`), OpenAPI specs and database tables (SQL `CREATE TABLE` in `.sql`
+files or Python strings, SQLAlchemy models), then reports where they disagree:
 
 - **Wrong now:** the frontend calls a route that does not exist; the spec documents an
   operation nobody implemented; the spec says a route needs authentication and the code
@@ -162,8 +164,17 @@ database tables (SQL `CREATE TABLE` in `.sql` files or Python strings, SQLAlchem
   fetched by id with no sign that the caller owns it; SQL built by inserting a function
   argument into the text; a GET that changes data; a route missing from the spec; a table with no primary
   key; an `_id` column with no foreign key.
-- **Unclear:** things the audit could not decide, for a person to look at.
+- **Unclear:** things the audit could not decide, for a person to look at. For example a
+  frontend request whose address, server or method is not written in the source.
 - **Not examined:** stated every time, including any layer it did not find.
+
+The address of a request may be put together: `'/orders/' + id`, a template text with a
+constant of the same file in it, or a path behind the `baseURL` of a client. A request to
+another server by name is left out, and the report says how many there were. If a setting names
+the server of a client, nothing about its requests is "wrong now", because they may go to
+another backend. Of a client made with `ky`, only the address and the method are compared, not
+what it sends. If no route shows the base address of a client, such as `/backend`, and the rest
+of the address fits a route, the audit takes it for a word that the development server removes.
 
 Add your requirements to check the code against them:
 
@@ -315,7 +326,12 @@ python cli.py audit path/to/app --baseline baseline.json    # on the pull reques
 With `--baseline` the report shows only what the change did: new findings, fixed findings,
 and a count of what was already there. It exits 1 only when the change adds something that
 is wrong now, so known problems do not block every pull request. A finding that only moved
-to another line is not new. `docs/audit-on-pull-requests.md` has a GitHub Actions example.
+to another line or another file is not new. A finding that is gone counts as fixed only if
+this audit could have shown it again: it read everything the earlier one read, the change did
+not just hide the code behind it, and the requirement or rule behind the finding is still
+there. If something that could be read before cannot be read now,
+the report says so and it exits 3: that is not a pass. `docs/audit-on-pull-requests.md` has a
+GitHub Actions example.
 
 ### In a real browser
 
@@ -345,7 +361,9 @@ python cli.py full-report path/to/app -r requirements.md -p permissions.yaml \
 a table of which checks were run and which were not (with the reason), every finding marked
 with the check it came from, one row per requirement (linked code, what was checked,
 tests), the permissions table, and what was not examined. A check that was not run is
-listed as not run, never as passed. `--html` writes a self-contained page that reads well on
+listed as not run, never as passed. If something you asked for could not be carried out,
+because nothing answered at the address or a source file could not be read, it exits 3 even
+when nothing wrong was found. `--html` writes a self-contained page that reads well on
 a phone and prints cleanly. Try it on the sample:
 
 ```bash
@@ -397,9 +415,10 @@ CPU. That is why every proposal needs a person's confirmation.
 How well this works on code we did not write is recorded honestly in
 `docs/real-code-trial.md`, and checked on every change by `python trials/planted_faults.py`.
 
-It exits 1 when there is a "wrong now" finding. It compares the layers with each other; it
-reads data access but not the rest of the handler logic, and does not know your requirements, so a clean result means the layers
-agree, not that the product is right.
+It exits 1 when there is a "wrong now" finding, and 3 when there is none but a source file
+could not be read, or there was no source it can read. It compares the layers with each other; it reads data access but not the
+rest of the handler logic, and does not know your requirements, so a clean result means the
+layers agree, not that the product is right.
 
 From an OpenAPI spec (auto-detected by `.yaml` extension):
 

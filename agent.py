@@ -55,7 +55,12 @@ import live_checks
 import full_report
 
 CONFIRMED, CLEARED, NOT_RUN = "confirmed", "cleared", "not run"
-PASSTHROUGH = ("FINDINGS_USER_TOKEN", "FINDINGS_USER_COOKIE", "FINDINGS_OTHER_ID", "FINDINGS_PATH_ID")
+SILENT = "nothing answered at the address"
+# Steps that run only when someone asks for them, and whose failure leaves something untested.
+ASKED_FOR = ("Sign in", "Test the findings", "Try the permissions table", "Browse the application",
+             "Carry out journeys")
+PASSTHROUGH = ("FINDINGS_USER_TOKEN", "FINDINGS_USER_COOKIE", "FINDINGS_OTHER_ID", "FINDINGS_PATH_ID",
+               "FINDINGS_OTHER_TOKEN", "FINDINGS_OTHER_COOKIE")
 
 
 class Refused(RuntimeError):
@@ -102,6 +107,11 @@ class Confirmation:
     verdict: str         # confirmed | cleared | not run
     evidence: str
 
+    @property
+    def not_found(self) -> bool:
+        """The server answered that there is no such route or row."""
+        return self.verdict == NOT_RUN and live_checks.ABSENT in self.evidence
+
 
 @dataclass
 class Cell:
@@ -113,6 +123,10 @@ class Cell:
     verdict: str         # holds | broken | not run
     evidence: str
 
+    @property
+    def not_found(self) -> bool:
+        return self.verdict == NOT_RUN and live_checks.ABSENT in self.evidence
+
 
 @dataclass
 class AgentRun:
@@ -123,6 +137,9 @@ class AgentRun:
     cleared: List[app_audit.Finding] = field(default_factory=list)
     untestable: List[str] = field(default_factory=list)
     cells: List[Cell] = field(default_factory=list)
+    browser: Optional[object] = None                        # browser_audit.BrowserReport
+    journeys: list = field(default_factory=list)            # journeys.JourneyResult
+    tests_passed: List[str] = field(default_factory=list)   # of the tests that already existed
     permission_tests_text: str = ""
     bodies: Dict[str, dict] = field(default_factory=dict)
     signed_in: List[str] = field(default_factory=list)
@@ -171,14 +188,14 @@ def check_environment(url: str, authorization: str = "") -> bool:
 
 
 def _reachable(url: str) -> Optional[str]:
-    """None if anything answers at the address, else why not. Any answer counts, even an error."""
+    """None if the application answers at the address, else why not. Any answer of its own counts, even an error."""
     import requests
 
     try:
-        requests.get(url, timeout=10, allow_redirects=False)
+        status = requests.get(url, timeout=10, allow_redirects=False).status_code
     except requests.exceptions.RequestException as exc:
         return f"{type(exc).__name__}"
-    return None
+    return f"status {status}, from a server in front of it" if status in (502, 503, 504) else None
 
 
 # ── Confirming findings with tests ────────────────────────────────────────────
@@ -210,11 +227,11 @@ def _assertion(message: str) -> Optional[str]:
 
 
 def confirm(findings: List[app_audit.Finding], url: str, allow_writes: bool, workdir: Path,
-            timeout: int = 600, bodies=None, extra_env=None) -> Tuple[str, List[Confirmation], List[str]]:
+            timeout: int = 600, bodies=None, extra_env=None) -> Tuple[str, List[Confirmation], List[str], str]:
     """Write the tests for the findings a request can settle, run them, and sort the findings.
 
-    Returns the test file, one Confirmation per testable finding, and the titles of findings
-    no request can settle.
+    Returns the test file, one Confirmation per testable finding, the titles of findings no
+    request can settle, and why the test run broke off ("" if it did not).
     """
     text, _, untestable = finding_tests.generate(findings, bodies)
     test_file = workdir / "test_findings.py"
@@ -225,15 +242,16 @@ def confirm(findings: List[app_audit.Finding], url: str, allow_writes: bool, wor
     env["FINDINGS_BASE_URL"] = url
     if allow_writes:
         env["FINDINGS_ALLOW_WRITES"] = "1"
-    outcomes, why_missing = _run_pytest(test_file, env, timeout)
+    names = finding_tests.names_of_tests(findings)
+    outcomes, problem = _run_pytest(test_file, env, timeout, list(names.values()))
 
     seen = set()
     confirmations: List[Confirmation] = []
     for f in findings:
         if not (f.check and f.method and f.path):
             continue
-        name = finding_tests.name_of_test(f.check, f.method, f.path)
-        outcome, message = outcomes.get(name, ("missing", why_missing))
+        name = names[(f.check, f.method, f.path)]
+        outcome, message = outcomes.get(name, ("missing", problem))
         if outcome == "failed" and _assertion(message) is not None:
             verdict, evidence = CONFIRMED, _assertion(message) or ""
         elif outcome == "passed":
@@ -245,7 +263,7 @@ def confirm(findings: List[app_audit.Finding], url: str, allow_writes: bool, wor
         if name not in seen:      # one test settles every finding that shares it
             confirmations.append(Confirmation(f.title, f.check, f.method, f.path, verdict, evidence))
             seen.add(name)
-    return text, confirmations, untestable
+    return text, confirmations, untestable, problem if confirmations else ""
 
 
 HOLDS, BROKEN = "holds", "broken"
@@ -257,23 +275,35 @@ def _role_tokens() -> List[str]:
                   if k.startswith("ROLE_") and k.endswith(("_TOKEN", "_COOKIE")) and os.environ[k])
 
 
-def _run_pytest(test_file: Path, env: dict, timeout: int) -> Tuple[Dict[str, Tuple[str, str]], str]:
-    """Run one generated test file. Returns each test's outcome, and why any are missing."""
+def _run_pytest(test_file: Path, env: dict, timeout: int, expected: List[str]) -> Tuple[Dict[str, Tuple[str, str]], str]:
+    """Run one generated test file. Returns the outcome of each test, and what kept some from an outcome ("" if nothing)."""
     results_file = test_file.with_suffix(".xml")
+    if results_file.is_file():           # of an earlier run in the same folder
+        results_file.unlink()
     try:
         subprocess.run([sys.executable, "-m", "pytest", str(test_file), "--junitxml", str(results_file), "-q",
                         "-p", "no:cacheprovider", "-o", "addopts="],
                        capture_output=True, text=True, env=env, cwd=str(test_file.parent), timeout=timeout)
-        return (_read_junit(results_file) if results_file.is_file() else {}), "the test run produced no result"
+        outcomes = _read_junit(results_file) if results_file.is_file() else {}
     except subprocess.TimeoutExpired:
         return {}, f"the test run did not finish in {timeout} seconds"
     except ET.ParseError:
         return {}, "the test results could not be read"
+    if not outcomes:
+        return {}, "the test run produced no result"
+    lost = [name for name in expected if name not in outcomes]
+    down = [name for name in expected if re.search(live_checks.DOWN, outcomes.get(name, ("", ""))[1])]
+    if lost:
+        return outcomes, f"the test run gave no result for {len(lost)} of {len(expected)} tests"
+    return outcomes, f"{len(down)} of {len(expected)} tests got no answer from the application" if down else ""
 
 
 def try_permissions(policy, url: str, allow_writes: bool, workdir: Path, timeout: int = 600,
-                    bodies=None, extra_env=None) -> Tuple[str, List[Cell]]:
-    """Try every cell of the permissions table on the running system."""
+                    bodies=None, extra_env=None) -> Tuple[str, List[Cell], str]:
+    """Try every cell of the permissions table on the running system.
+
+    Returns the test file, the cells, and why the test run broke off ("" if it did not).
+    """
     import permissions
 
     text = permissions.tests(policy, bodies)
@@ -286,10 +316,11 @@ def try_permissions(policy, url: str, allow_writes: bool, workdir: Path, timeout
         env["PERMISSIONS_PATH_ID"] = os.environ["FINDINGS_PATH_ID"]
     if allow_writes:
         env["PERMISSIONS_ALLOW_WRITES"] = "1"
-    outcomes, why_missing = _run_pytest(test_file, env, timeout)
+    expected = permissions.cell_tests(policy)
+    outcomes, problem = _run_pytest(test_file, env, timeout, list(expected))
     cells: List[Cell] = []
-    for name, (role, method, path, allowed) in permissions.cell_tests(policy).items():
-        outcome, message = outcomes.get(name, ("missing", why_missing))
+    for name, (role, method, path, allowed) in expected.items():
+        outcome, message = outcomes.get(name, ("missing", problem))
         if outcome == "passed":
             verdict, evidence = HOLDS, "refused" if not allowed else "let through"
             if (not allowed and role != permissions.ANONYMOUS and os.environ.get("OTHER_PATH_IDS")
@@ -310,7 +341,9 @@ def try_permissions(policy, url: str, allow_writes: bool, workdir: Path, timeout
             c.verdict = NOT_RUN
             c.evidence = (f"refused, but the sign-in for role {c.role} was never seen to work on a route it "
                           "may use, so this refusal proves nothing")
-    return text, cells
+    if cells and not problem and all(c.verdict == NOT_RUN for c in cells):
+        problem = f"none of the {len(cells)} cells could be tested: {cells[0].evidence[:160]}"
+    return text, cells, problem if cells else ""
 
 
 def _same_route(method: str, path: str, other_method: str, other_path: str) -> bool:
@@ -350,7 +383,7 @@ def find_spec(given: str, path: str, model, url: str = "") -> Tuple[Optional[dic
     if given:
         return request_bodies.load(given)
     for name in dict.fromkeys(r.file for r in model.spec_operations):
-        spec = request_bodies.parse((Path(path) / name).read_text(encoding="utf-8", errors="replace"))
+        spec = request_bodies.parse(app_audit.read_source(Path(path) / name) or "")
         if spec is not None:
             return spec, name
     if url:
@@ -372,11 +405,23 @@ def run(cfg: Config, workdir: Optional[Path] = None, today: Optional[datetime.da
         local = check_environment(cfg.url, cfg.authorization)
     steps: List[Step] = []
 
+    # What earlier runs found decides what to look at again, so it is read first.
+    memory, memory_problem = None, ""
+    if cfg.memory:
+        import agent_memory
+
+        try:
+            memory = agent_memory.load(Path(cfg.memory))
+        except agent_memory.MemoryError_ as exc:
+            memory_problem = str(exc)[:200]
+
     # 1. Read the source.
     model = app_audit.build_model(cfg.path)
     base = app_audit.audit(model, cfg.requirements, cfg.links, cfg.link_notes, cfg.policy)
+    unread = len(model.unread())
     steps.append(Step("Read the source", "done",
-                      f"{model.files_read} files, {len(model.routes)} routes, {len(base.findings)} findings"))
+                      f"{model.files_read} files, {len(model.routes)} routes, {len(base.findings)} findings"
+                      + (f"; {unread} file(s) could not be read" if unread else "")))
 
     run_ = AgentRun(report=None, audit=base, steps=steps)  # type: ignore[arg-type]
 
@@ -432,7 +477,7 @@ def run(cfg: Config, workdir: Optional[Path] = None, today: Optional[datetime.da
     elif not cfg.url:
         steps.append(Step("Sign in", "not run", "no address of a test environment was given (--url)"))
     elif problem:
-        steps.append(Step("Sign in", "not run", "nothing answered at the address"))
+        steps.append(Step("Sign in", "not run", SILENT))
     else:
         import sign_in as sign_in_module
 
@@ -457,14 +502,17 @@ def run(cfg: Config, workdir: Optional[Path] = None, today: Optional[datetime.da
             answered = True
             holder = Path(workdir) if workdir else Path(tempfile.mkdtemp(prefix="ata-agent-"))
             holder.mkdir(parents=True, exist_ok=True)
-            run_.tests_text, run_.confirmations, run_.untestable = confirm(
-                base.findings, cfg.url, cfg.allow_writes, holder, cfg.test_timeout, run_.bodies, signed_env)
+            # A hole seen in an earlier run is asked about again, whatever the source shows by now.
+            seen_before = agent_memory.to_ask_again(memory, base.findings, model) if memory is not None else []
+            run_.tests_text, run_.confirmations, run_.untestable, broke = confirm(
+                base.findings + seen_before, cfg.url, cfg.allow_writes, holder, cfg.test_timeout, run_.bodies, signed_env)
             by = {(c.method, c.path, c.check): c for c in run_.confirmations}
             final = []
-            for f in base.findings:
+            for f in base.findings + seen_before:
                 c = by.get((f.method, f.path, f.check)) if f.check else None
                 if c is None or c.verdict == NOT_RUN:
-                    final.append(f)
+                    # Not asked, a hole from an earlier run is no finding of this one: the memory reports it.
+                    final += [f] if f not in seen_before else []
                 elif c.verdict == CONFIRMED:
                     final.append(dataclasses.replace(
                         f, group="wrong_now",
@@ -472,7 +520,7 @@ def run(cfg: Config, workdir: Optional[Path] = None, today: Optional[datetime.da
                 else:
                     run_.cleared.append(f)
             counts = {v: len([c for c in run_.confirmations if c.verdict == v]) for v in (CONFIRMED, CLEARED, NOT_RUN)}
-            steps.append(Step("Test the findings", "done",
+            steps.append(Step("Test the findings", "failed" if broke else "done", broke or
                               f"{len(run_.confirmations)} testable: {counts[CONFIRMED]} confirmed, "
                               f"{counts[CLEARED]} cleared, {counts[NOT_RUN]} not run"))
 
@@ -484,16 +532,16 @@ def run(cfg: Config, workdir: Optional[Path] = None, today: Optional[datetime.da
     elif not cfg.url:
         steps.append(Step("Try the permissions table", "not run", "no address of a test environment was given (--url)"))
     elif not answered:
-        steps.append(Step("Try the permissions table", "not run", "nothing answered at the address"))
+        steps.append(Step("Try the permissions table", "not run", SILENT))
     else:
         holder = Path(workdir) if workdir else Path(tempfile.mkdtemp(prefix="ata-agent-"))
         holder.mkdir(parents=True, exist_ok=True)
-        run_.permission_tests_text, run_.cells = try_permissions(
+        run_.permission_tests_text, run_.cells, broke = try_permissions(
             cfg.policy, cfg.url, cfg.allow_writes, holder, cfg.test_timeout, run_.bodies, signed_env)
         final, role_cleared = _settle_role_findings(final, run_.cells, model.routes)
         run_.cleared += role_cleared
         tally = {v: len([c for c in run_.cells if c.verdict == v]) for v in (HOLDS, BROKEN, NOT_RUN)}
-        steps.append(Step("Try the permissions table", "done",
+        steps.append(Step("Try the permissions table", "failed" if broke else "done", broke or
                           f"{len(run_.cells)} cells: {tally[HOLDS]} hold, {tally[BROKEN]} broken, "
                           f"{tally[NOT_RUN]} not run"))
 
@@ -506,12 +554,13 @@ def run(cfg: Config, workdir: Optional[Path] = None, today: Optional[datetime.da
     elif not cfg.browse:
         steps.append(Step("Browse the application", "not run", "turned off (--no-browser)"))
     elif not answered:
-        steps.append(Step("Browse the application", "not run", "nothing answered at the address"))
+        steps.append(Step("Browse the application", "not run", SILENT))
     else:
         import browser_audit
 
         try:
-            browser = browser_audit.report(browser_audit.browse(cfg.url, headers=cfg.headers), model)
+            again = agent_memory.pages_to_open_again(memory) if memory is not None else []
+            browser = browser_audit.report(browser_audit.browse(cfg.url, headers=cfg.headers, again=again), model)
             steps.append(Step("Browse the application", "done",
                               f"{len(browser.seen.pages)} pages, {len(browser.findings)} finding(s)"))
         except browser_audit.BrowserUnavailable as exc:
@@ -519,12 +568,17 @@ def run(cfg: Config, workdir: Optional[Path] = None, today: Optional[datetime.da
         except Exception as exc:  # a browser can fail in many ways; the run goes on and says so
             steps.append(Step("Browse the application", "failed", f"{type(exc).__name__}: {str(exc)[:160]}"))
 
+    run_.browser = browser
+
     # 5. Carry out the written journeys.
     journey_results: list = []
     if not cfg.journeys:
-        steps.append(Step("Carry out journeys", "not run", "no journeys file was given"))
+        steps.append(Step("Carry out journeys", "not run", "the journeys file has no journey that could be used"
+                          if cfg.journey_problems else "no journeys file was given"))
     elif not cfg.url:
         steps.append(Step("Carry out journeys", "not run", "no address of a test environment was given (--url)"))
+    elif not answered:       # in the browser every journey would look like a fault
+        steps.append(Step("Carry out journeys", "not run", SILENT))
     else:
         import journeys
 
@@ -535,21 +589,27 @@ def run(cfg: Config, workdir: Optional[Path] = None, today: Optional[datetime.da
                               f"{len(journey_results)} journeys, {len(failed)} failed"))
         except Exception as exc:
             steps.append(Step("Carry out journeys", "failed", f"{type(exc).__name__}: {str(exc)[:160]}"))
+    run_.journeys = journey_results
 
     # 6. Tests that already exist.
     trace = validation = None
-    if cfg.tests and cfg.requirements is not None:
+    if cfg.tests and cfg.requirements is None:
+        steps.append(Step("Line existing tests up with requirements", "not run", "no requirements were given"))
+    elif cfg.tests:
         import traceability
 
-        trace = traceability.build_report(cfg.requirements, traceability.scan_tests(cfg.tests))
+        trace = traceability.trace(cfg.requirements, cfg.tests)
         steps.append(Step("Line existing tests up with requirements", "done",
                           f"{len(trace.uncovered)} requirement(s) have no test"))
-        if cfg.validate:
-            import validation as validation_module
+    if cfg.validate and not cfg.tests:
+        steps.append(Step("Check that each test can fail", "not run", "no tests were given (--tests)"))
+    elif cfg.validate:
+        import validation as validation_module
 
-            validation = validation_module.validate_tests(cfg.tests)
-            steps.append(Step("Check that each test can fail", "done" if not validation.problem else "failed",
-                              validation.problem or f"{len(validation.validated)} proven able to fail"))
+        validation = validation_module.validate_tests(cfg.tests)
+        run_.tests_passed = validation.passed
+        steps.append(Step("Check that each test can fail", "done" if not validation.problem else "failed",
+                          validation.problem or f"{len(validation.validated)} proven able to fail"))
 
     report = full_report.build(cfg.path, settled, browser, trace, validation,
                                requirements_given=cfg.requirements is not None, tests_given=bool(cfg.tests),
@@ -589,6 +649,18 @@ def run(cfg: Config, workdir: Optional[Path] = None, today: Optional[datetime.da
                                                  result.detail, result.failed_at))
     report.items.sort(key=lambda i: {"wrong_now": 0, "likely": 1, "unclear": 2}.get(i.group, 3))
 
+    # Asked for, and not carried out. A run in which nothing answered must not end like one in which
+    # everything was fine. A model only proposes, so its failure changes nothing here.
+    given = {"Sign in": cfg.sign_in or cfg.sign_in_problems, "Find request bodies": cfg.spec,
+             "Carry out journeys": cfg.journeys}
+    # When nothing answered, one line says so for every step that needed an answer.
+    report.not_done += [f"{s.name}: {s.detail}" for s in steps if (s.status == "failed" and s.name in ASKED_FOR)
+                        or (s.status == "not run" and given.get(s.name) and s.detail != SILENT)]
+    report.not_done += [f"Carry out journeys: {problem}" for problem in cfg.journey_problems]
+    if cfg.spec and spec is not None and not cfg.url:
+        report.not_done.append("Find request bodies: the API spec was read, and no request was sent with it, because no "
+                               "address of a test environment was given (--url)")
+
     run_.report = report
     run_.audit = settled
     run_.where = {
@@ -602,22 +674,26 @@ def run(cfg: Config, workdir: Optional[Path] = None, today: Optional[datetime.da
     # Last: what changed since the run before, and remember this one.
     if not cfg.memory:
         steps.append(Step("Compare with the last run", "not run", "no memory file was given (--memory FILE)"))
-    else:
-        import agent_memory
-
+    elif memory is not None:
+        record, wrong = agent_memory.snapshot(run_, cfg.path, today)
+        run_.changes, memory = agent_memory.compare(run_, record, wrong, memory)
+        c = run_.changes
+        if c is not None and c.not_retested:
+            report.not_done.append(f"Compare with the last run: {len(c.not_retested)} fault(s) from an earlier run "
+                                   "were not tested again, so nobody knows whether they are fixed")
         try:
-            earlier = agent_memory.load(Path(cfg.memory))
-            record = agent_memory.snapshot(run_, cfg.path, today)
-            run_.changes = agent_memory.compare(record, earlier)
-            agent_memory.save(Path(cfg.memory), earlier + [record])
+            agent_memory.save(Path(cfg.memory), memory)
             run_.remembered = True
-            c = run_.changes
+        except OSError as exc:
+            memory_problem = f"this run could not be remembered: {str(exc)[:160]}"
+        if not memory_problem:
             steps.append(Step("Compare with the last run", "done",
                               "the first run remembered" if c is None else
                               f"{len(c.fixed)} fixed, {len(c.new)} new, {len(c.back_again)} back again, "
                               f"{len(c.stopped_running)} stopped running"))
-        except (agent_memory.MemoryError_, OSError) as exc:
-            steps.append(Step("Compare with the last run", "failed", str(exc)[:200]))
+    if memory_problem:
+        steps.append(Step("Compare with the last run", "failed", memory_problem))
+        report.not_done.append(f"Compare with the last run: {memory_problem}")
     run_.needs_person = _needs_person(run_, journey_results, cfg)
     return run_
 
@@ -628,7 +704,7 @@ def _needs_person(run_: AgentRun, journey_results: list, cfg: Config) -> List[st
     if changes is not None and changes.back_again:
         out.append(f"{len(changes.back_again)} fault(s) that were fixed are back. See “Since the last run”.")
     if changes is not None and changes.stopped_running:
-        out.append(f"{len(changes.stopped_running)} check(s) that ran last time did not run this time. "
+        out.append(f"{len(changes.stopped_running)} check(s) that ran before did not run this time. "
                    "They were not passed.")
     step = next((s for s in run_.steps if s.name == "Sign in"), None)
     if step is not None and step.status == "failed":
@@ -716,7 +792,7 @@ def render_markdown(run_: AgentRun) -> str:
         extra.append("")
     if run_.needs_person:
         extra += ["## Needs a person", ""] + [f"- {line}" for line in run_.needs_person] + [""]
-    if run_.remembered:
+    if run_.remembered or run_.changes is not None:
         import agent_memory
 
         extra = agent_memory.render(run_.changes) + extra
@@ -731,6 +807,7 @@ def to_json(run_: AgentRun) -> str:
         "app": run_.report.app_name,
         "date": run_.report.date,
         "ok": run_.ok,
+        "not_done": run_.report.not_done,
         "where": run_.where,
         "steps": [dataclasses.asdict(s) for s in run_.steps],
         "confirmations": [dataclasses.asdict(c) for c in run_.confirmations],

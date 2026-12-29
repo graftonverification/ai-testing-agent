@@ -62,19 +62,28 @@ class FullReport:
     requirement_rows: List[List[str]] = field(default_factory=list)   # id, linked to, checked, result, tests
     permissions_table: List[str] = field(default_factory=list)        # Markdown lines
     not_examined: List[str] = field(default_factory=list)
+    not_done: List[str] = field(default_factory=list)   # what was asked for and could not be carried out
 
     def of(self, group: str) -> List[Item]:
         return [i for i in self.items if i.group == group]
 
     @property
     def ok(self) -> bool:
-        return not self.of("wrong_now")
+        """Nothing is wrong in what was checked, and everything that was asked for was carried out."""
+        return not self.of("wrong_now") and not self.not_done
+
+    @property
+    def exit_code(self) -> int:
+        """0 ok, 1 something is wrong now, 3 nothing wrong was found but not all that was asked for was tested."""
+        return 0 if self.ok else 1 if self.of("wrong_now") else 3
 
 
 def build(app_path: str, audit_report: app_audit.AuditReport, browser=None, trace=None, validation=None,
           requirements_given: bool = False, tests_given: bool = False, url: str = "",
-          today: Optional[datetime.date] = None) -> FullReport:
-    """Put the results of every check that was run into one report."""
+          today: Optional[datetime.date] = None, browser_problem: str = "") -> FullReport:
+    """Put the results of every check that was run into one report.
+
+    `browser_problem` says why the browser check was asked for and could not be carried out."""
     report = FullReport(Path(app_path).resolve().name, (today or datetime.date.today()).isoformat())
     model = audit_report.model
 
@@ -85,6 +94,7 @@ def build(app_path: str, audit_report: app_audit.AuditReport, browser=None, trac
     report.items += [Item(f.group, "Source", f.title, f.detail, f.where) for f in audit_report.findings]
     report.not_examined += [f"Source: {n}" for n in audit_report.not_examined
                             if not n.startswith(("Permissions: no table", "Requirements: none were given"))]
+    report.not_done += [f"Read the source: {line}" for line in app_audit.named(model.unread())]
 
     # Requirements against code.
     tests_by_requirement = dict(trace.covered) if trace is not None else {}
@@ -124,8 +134,9 @@ def build(app_path: str, audit_report: app_audit.AuditReport, browser=None, trac
                 "Browser: these backend routes were never seen being called: "
                 + ", ".join(browser.routes_never_seen[:20]) + ".")
     else:
-        report.parts.append(Part("Browser check", False,
+        report.parts.append(Part("Browser check", False, browser_problem or
                                  "No address of a running test environment was given (--url)."))
+        report.not_done += [f"Browser check: {browser_problem}"] if browser_problem else []
 
     # Tests against requirements.
     if trace is not None:
@@ -133,6 +144,7 @@ def build(app_path: str, audit_report: app_audit.AuditReport, browser=None, trac
         report.parts.append(Part("Tests against requirements", True,
                                  f"{total - len(trace.uncovered)} of {total} requirements have a test; "
                                  f"{len(trace.tests)} tests read."))
+        report.not_done += [f"Tests against requirements: {name}" for name in trace.unread]
         for req in trace.uncovered:
             report.items.append(Item("likely", "Tests", f"{req.id} has no test",
                                      f"“{req.text[:140]}” Nothing would notice if this stopped working.",
@@ -149,10 +161,14 @@ def build(app_path: str, audit_report: app_audit.AuditReport, browser=None, trac
         why = ("No requirements file was given." if not requirements_given else "No tests were given (--tests).")
         report.parts.append(Part("Tests against requirements", False, why))
 
+    if tests_given and not requirements_given and validation is None:
+        report.not_done.append("Tests against requirements: no requirements file was given")
+
     # Whether the tests can fail.
     if validation is not None:
         if validation.problem:
             report.parts.append(Part("Whether each test can fail", False, f"The run did not complete: {validation.problem}"))
+            report.not_done.append(f"Whether each test can fail: the run did not complete: {validation.problem}")
         else:
             report.parts.append(Part(
                 "Whether each test can fail", True,
@@ -182,6 +198,10 @@ def render_markdown(report: FullReport, extra: Optional[List[str]] = None) -> st
     not_run = [p.name for p in report.parts if not p.ran]
     if wrong:
         verdict = f"**{wrong} thing(s) are wrong now.**"
+        if report.not_done:
+            verdict += " There may be more: not everything that was asked for was tested."
+    elif report.not_done:
+        verdict = "**Not fully tested, so this is not a pass.** Nothing was found wrong in what was checked."
     elif likely:
         verdict = f"**Nothing found wrong now.** {likely} thing(s) are likely to go wrong."
     else:
@@ -195,6 +215,10 @@ def render_markdown(report: FullReport, extra: Optional[List[str]] = None) -> st
         "",
         verdict,
         "",
+    ]
+    if report.not_done:
+        lines += ["Asked for, and not carried out:", ""] + [f"- {item}" for item in report.not_done] + [""]
+    lines += [
         "| | Count |",
         "|---|---|",
         f"| Wrong now | {wrong} |",

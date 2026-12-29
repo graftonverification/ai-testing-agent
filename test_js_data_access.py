@@ -1,8 +1,15 @@
 """What a JavaScript or TypeScript handler reads and writes."""
 
+import os
+import subprocess
+import sys
+
+import pytest
+
 import app_audit
 import data_access
 import js_data_access
+import shapes
 
 SERVICE = (
     "import prisma from './prisma-client';\n"
@@ -130,3 +137,54 @@ def test_tables_dropped_then_created_stay_and_tables_dropped_later_go(tmp_path):
     assert sorted(t.name for t in model.tables) == ["_links", "post"]
     titles = [f.title for f in app_audit.audit(model).findings]
     assert "No route reads or writes table `_links`" not in titles, "a link table an ORM manages"
+
+
+def test_code_is_told_from_comments_and_texts():
+    source = (
+        "// Only the owner's row may be read.\n"
+        "const a = 'it is // not a comment'; /* don't\n stop { here */\n"
+        "const b = `SELECT id FROM orders -- ${x}`;\n"
+        "const c = s.replace(/['\"`{(]/g, '') / 2;\n"
+        "function f() { return \"}\"; }\n"
+        "const page = <p>Don't</p>;\n"
+        "const d = 'https://example.org/a';\n")
+    read = shapes.script(source)
+    assert [source[start:end] for start, end in read.texts] == [
+        "'it is // not a comment'", "`SELECT id FROM orders -- ${x}`", "''", '"}"', "'https://example.org/a'"]
+    assert len(read.code) == len(source) and [len(x) for x in read.code.split("\n")] == [len(x) for x in source.split("\n")]
+    assert "owner" not in read.code and "stop" not in read.code and "SELECT id" in read.code
+    start = source.index("{ return")
+    assert source[start:read.closed[start]] == '{ return "}"; }'
+
+
+def test_long_and_unfinished_files_cost_no_time(tmp_path):
+    """Each of these once kept the audit busy for hours, or ended it with an error."""
+    patterns = "".join(f"add(/^\\d{{{i}}}\\s\\w+\\.$/)\n" for i in range(300))
+    (tmp_path / "keys.js").write_text("const key = `order-${id}`\ndelete cache[key]\n" + patterns)
+    (tmp_path / "open.js").write_text("fetch('/api/orders" + "\\\\ \\n" * 300 + "\n)\nconst q = \"SELECT id" + "\\t" * 300 + "\n")
+    (tmp_path / "app.py").write_text(
+        "from flask import Flask\napp = Flask(__name__)\n\n@app.route('/a')\n@login_required\ndef a():\n    return {}\n\n"
+        "PICTURE = " + " + ".join(["'data'"] * 2000) + "\nTEXT = a" + ".add(1)" * 1000 + "\n")
+    ended = subprocess.run([sys.executable, "cli.py", "audit", str(tmp_path)], capture_output=True, text=True, timeout=60,
+                           env={**os.environ, "AI_AGENT_TELEMETRY": "false"})
+    assert ended.returncode == 0 and "Traceback" not in ended.stderr, ended.stderr[-600:]
+
+
+@pytest.mark.parametrize("call, hidden", [
+    ("db.query(MINE)", True), ("db.prepare(MINE).all(1)", True), ("db.all(MINE, [], done)", True), ("db.any(MINE)", True),
+    ("pool.execute(QUERIES.mine)", True), ("client.query({ text: MINE })", True), ("db.oneOrNone(MINE)", True),
+    ("cache.get(key)", False), ("list.all(MINE)", False), ("rows.find((row) => row.id)", False), ("rows.find(function (row) { })", False),
+    ("db.query('SELECT id FROM orders')", False), ("db.query('BEGIN')", False), ("rows.map(shown)", False),
+    ("db.query('SELECT ' + FIELDS + ' FROM orders')", True), ("res.send(`Dear ${name}, your order ${id} is on its way`)", False),
+    ("res.send('Dear ' + name + ', thank you')", False)])
+def test_a_statement_that_is_kept_elsewhere_is_noticed(call, hidden):
+    two = "function find(id) { return db.query('SELECT id FROM orders WHERE id = $1', [id]); }\n"
+    index = js_data_access.index_functions([("a.js", two), ("b.js", two)])
+    data = js_data_access.handler_data("{ return " + call + "; }", "app.js", 1, index)
+    assert bool(data.unreadable) == hidden
+
+
+def test_a_link_to_a_page_is_not_the_address_of_a_request():
+    source = ("const menu = <Link to=\"/a\">A</Link>;\nrouter.push('/b');\nnavigate(`/c/${id}`);\n<Route path=\"/d\" />;\n"
+              "const path = '/e';\nconst URL = `/f/${id}`;\n")
+    assert js_data_access.addresses(source) == ["/e", "/f/{}"]
