@@ -88,7 +88,8 @@ class HandlerData:
     checked: Set[str] = field(default_factory=set)
     functions_followed: int = 0
     # Places, as (file, line), where the database is asked something this reader could not follow: the
-    # statement is kept elsewhere, two functions share the name that is called, or it is too many calls away.
+    # statement or a part of it is kept elsewhere, two functions share the name that is called, or it is too many
+    # calls away.
     unreadable: Set[Tuple[str, int]] = field(default_factory=set)
     words: Set[str] = field(default_factory=set)       # the names in the code itself, and texts of one word
 
@@ -110,6 +111,16 @@ def mark(text: str) -> str:
 
 def is_sql(text: str) -> bool:
     return bool(_IS_SQL_ANY_CASE.match(text))
+
+
+# Where a value stands in a statement. A piece that is put in anywhere else can name a column: WHERE {}, SELECT {}.
+_VALUES = re.compile(r"\b(?:IN|VALUES)\s*\([^()]*\)|(?:[=<>|(]|\bBETWEEN\s+\S+\s+AND\b|\b(?:I?LIKE|LIMIT|OFFSET|BETWEEN)\b)\s*['\"%$:]*\{\}",
+                     re.IGNORECASE)
+
+
+def is_open(statement: str) -> bool:
+    """Whether a part of a statement that can name a column is only put in when it runs, as {} shows it."""
+    return "{}" in _VALUES.sub(" ", statement)
 
 
 def _compared(clause: str) -> List[str]:
@@ -430,6 +441,8 @@ def handler_data(func: ast.AST, file: str, index: FunctionIndex) -> HandlerData:
         def record(sql, line) -> None:
             names = sorted({n.id for expr in sql[2] for n in ast.walk(expr) if isinstance(n, ast.Name)})
             found = parse_sql(sql[0], where, line, sql[1])
+            if is_open(sql[0]):
+                data.unreadable.add((where, line))
             for access in found:
                 access.inserted = names
                 access.from_parameter = bool(params & set(names))

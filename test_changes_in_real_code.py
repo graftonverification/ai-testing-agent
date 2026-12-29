@@ -103,7 +103,44 @@ def _spec(properties, response="{description: ok}"):
         f"            schema: {{type: object, required: [title], properties: {{{properties}}}}}\n      responses: {{'200': {response}}}\n")}
 
 
+ROUTER = ("from fastapi import APIRouter, Depends\n\nrouter = APIRouter(prefix='/orders', tags=['orders'])\n\n\n@router.get('')\ndef orders(user=Depends(current_user)):\n"
+          "    return []\n\n\n@router.post('')\ndef add(%s):\n    return {}\n")
+BLUEPRINT = ("from flask import Blueprint\n\nbp = Blueprint('orders', __name__, url_prefix='/api/orders')\n\n\n@bp.route('')\n@login_required\ndef orders():\n    return []\n\n\n"
+             "@bp.route('', methods=['POST'])\n@login_required\ndef add():\n    return {}\n")
+PAGE = ("export function Upload() {\n  return (\n    <form>\n      <p>Choose a picture</p>\n      <button onClick={() => fetch('/api/me/orders')}>Mine</button>\n    </form>\n  );\n}\n"
+        "export const all = () => fetch('/api/orders');\n")
+INVOICES = "CREATE TABLE invoices (id INTEGER PRIMARY KEY, user_id INTEGER);\n"
+NO_INVOICES = "The code uses table `invoices`, which the database does not define"
+
+
+def _invoices(schema):
+    return {**_py(PLAIN % RIGHT.replace("orders", "invoices")), "schema.sql": schema}
+
+
 REPAIRED = {
+    # The application is split into files, and the check is added in the same change.
+    "split into routers": (
+        {"api/main.py": LISTS + "\n\n@app.post('/api/orders')\ndef add():\n    return {}\n"},
+        {"api/main.py": "from fastapi import FastAPI\n\nfrom .routers import orders\n\napp = FastAPI()\napp.include_router(orders.router, prefix='/api')\n",
+         "api/routers/orders.py": ROUTER % "user=Depends(current_user)"}, NO_CHECK),
+    "split into blueprints": (
+        {"shop/app.py": FLASK + "@app.route('/api/orders')\n@login_required\ndef orders():\n    return []\n\n\n@app.route('/api/orders', methods=['POST'])\ndef add():\n    return {}\n"},
+        {"shop/app.py": "from flask import Flask\n\nfrom .orders import bp\n\napp = Flask(__name__)\napp.register_blueprint(bp)\n", "shop/orders.py": BLUEPRINT}, NO_CHECK),
+    # Words that look like code, beside the repair.
+    **{f"the page says: {words}": (
+        {"app.py": LISTS, "Upload.jsx": PAGE}, {"app.py": LISTS, "Upload.jsx": PAGE.replace("a picture", words).replace("/api/me/orders", "/api/orders")}, NO_ROUTE)
+       for words in ("a picture (image/*)", "a file, */* is allowed", "or press ` for help", "one you don't need")},
+    **{f"the table added under the note {note}": (_invoices(SCHEMA), _invoices(schema), NO_INVOICES) for note, schema in {
+        "-- Down payments": SCHEMA + "\n-- Down payments and what is still owed\n" + INVOICES,
+        "-- Rollback: DROP TABLE": "-- Rollback: DROP TABLE invoices;\n" + INVOICES + SCHEMA,
+        "--rollback of Liquibase": "--liquibase formatted sql\n\n--changeset anna:1\n" + SCHEMA + "--rollback DROP TABLE orders;\n\n--changeset anna:2\n" + INVOICES}.items()},
+    # The request goes another way.
+    "the address of the client moves into its base": (
+        _send("{ title }", top="const http = axios.create();\n", call="http.post('/api/orders', %s)"),
+        _send("{ title, price }", top="const http = axios.create({ baseURL: '/api' });\n", call="http.post('/orders', %s)"), NO_PRICE),
+    "a request to another server beside it": (
+        _asks("fetch('/api/me/orders');"), _asks("fetch('/api/orders');\nfetch('https://api.github.com/user/repos');"), NO_ROUTE),
+    "a query put behind the address": (_asks("fetch('/api/me/orders');"), _asks("fetch('/api/orders' + query);"), NO_ROUTE),
     # Something else says a word of the address.
     "a link to a page of that name": (_asks("fetch('/api/me/orders');"), _asks("fetch('/api/orders');\nconst menu = <Link to=\"/orders\">Orders</Link>;"), NO_ROUTE),
     "then the page is opened": (_asks("fetch('/api/me/orders');"), _asks("fetch('/api/orders');\nrouter.push('/orders');"), NO_ROUTE),
@@ -198,7 +235,7 @@ STILL_SEEN = {
     "a file with another name": (
         {**_asks("fetch('/api/orders');"), "load.js": "export const load = (page) => fetch(page.address);\n"},
         {**_asks("fetch('/api/orders');"), "read.js": "export const load = (page) => fetch(page.address);\n"},
-        "A frontend request whose address is built at run time"),
+        "A frontend request that is put together at run time"),
 }
 
 
@@ -209,7 +246,37 @@ def test_a_fault_that_is_written_in_another_way_is_still_the_same(compare, case)
     assert title not in _titles(change.fixed) + _titles(change.new) + _titles(change.gone) and sum(change.unchanged.values()) >= 1
 
 
+NO_DELETE = "The frontend calls DELETE /api/orders/{id}, which no backend route defines"
+DELETES = "export const all = () => fetch('/api/orders');\n%sexport const remove = (id%s) => fetch(%s, %s);\n"
+MAY_BE = "An address that can be `/api/orders/{id}` stands in `web.ts`"
+
+
+def _deletes(address, options, top="", more=""):
+    return {"app.py": LISTS, "web.ts": DELETES % (top, more, address, options)}
+
+
 OUT_OF_SIGHT = {
+    **{f"the method given as {options}": (_deletes("`/api/orders/${id}`", "{ method: 'DELETE' }"), _deletes("`/api/orders/${id}`", options, top, more), NO_DELETE, MAY_BE)
+       for options, top, more in (("REMOVE", "const REMOVE = { method: 'DELETE' };\n", ""), ("{ method }", "", ", method = 'DELETE'"),
+                                  ("{ method: hard ? 'DELETE' : 'GET' }", "", ", hard"))},
+    "the address made by a function in the same file": (
+        _deletes("`/api/orders/${id}`", "{ method: 'DELETE' }"),
+        _deletes("orderUrl(id)", "{ method: 'DELETE' }", top="const orderUrl = (id) => `/api/orders/${id}`;\n"), NO_DELETE, MAY_BE),
+    "the rest of the address in a variable": (
+        {**_deletes("`/api/orders/${id}`", "{ method: 'DELETE' }"), "keys.py": FLASK + "@app.delete('/api/orders')\n@login_required\ndef none(): ...\n"},
+        {**_deletes("'/api/orders' + rest", "{ method: 'DELETE' }", more=", rest = `/${id}`"), "keys.py": FLASK + "@app.delete('/api/orders')\n@login_required\ndef none(): ...\n"},
+        NO_DELETE, MAY_BE),
+    "a client with a base address from the settings": (
+        _deletes("`/api/orders/${id}`", "{ method: 'DELETE' }"),
+        {"app.py": LISTS, "web.ts": "const http = axios.create({ baseURL: API });\nexport const all = () => http.get('/api/orders');\nexport const remove = (id) => http.delete(`/api/orders/${id}`);\n"},
+        NO_DELETE, MAY_BE),
+    "the conditions of a statement in a list": (
+        _py(PLAIN % WRONG), _py("where = ['customer = %s']\nreturn db.execute('SELECT id FROM orders WHERE ' + ' AND '.join(where), (user,)).fetchall()"),
+        NO_COLUMN, "1 more place(s) in the backend"),
+    "the fields of a statement in a constant": (
+        _js(f"res.json(await db.query('{WRONG}', [req.user.id]));"),
+        _js("res.json(await db.query('SELECT ' + FIELDS + ' FROM orders WHERE customer = %s', [req.user.id]));", top="const FIELDS = 'id, title';\n"),
+        NO_COLUMN, "1 more place(s) in the backend"),
     **{f"the statement in a constant, run by {run}": (
         _js(f"res.json(await db.query('{WRONG}', [req.user.id]));"),
         _js(f"res.json(await {run});", top=f"const MINE = '{WRONG.replace('id FROM', 'id, title FROM')}';\n"), NO_COLUMN, "1 more place(s) in the backend")
@@ -296,6 +363,22 @@ def test_a_field_repaired_of_two_leaves_the_old_fault_and_a_new_one_beside_it_is
     assert left.ok and left.new == [] and left.fixed == [] and left.gone == []
     more = compare(one, neither)
     assert len(more.new_faults) == 1 and more.fixed == [] and not more.ok, "one more field is missing than before"
+
+
+def test_a_note_about_an_unused_route_is_not_settled_when_there_are_too_many_to_name(compare):
+    def app(count, called):
+        routes = "".join(f"@app.get('/r{i}')\ndef r{i}(user=Depends(current_user)): ...\n" for i in range(count))
+        return {"app.py": FASTAPI % "" + routes, "ui.js": "".join(f"fetch('/r{i}');\n" for i in called)}
+    few = app(5, called=[0])                            # r1, r2, r3 and r4 are not called: one note for each
+    more = compare(few, app(9, called=[0, 4]))          # now r1, r2, r3 and five new ones: one note for all
+    assert _titles(more.fixed) == ["Nothing in the frontend calls GET /r4"]
+    assert [title[:1] for title in _titles(more.new)] == ["7"] and more.ok
+    fewer = compare(app(9, called=[0]), app(3, called=[0]))       # 8 were not called; 6 of them are gone, r1 and r2 are left
+    assert fewer.new == [] and fewer.fixed == [] and fewer.unchanged["unclear"] == 2 and fewer.ok
+    none = compare(app(9, called=[0]), app(3, called=[0, 1, 2]))
+    assert [title[:1] for title in _titles(none.fixed)] == ["8"]
+    nobody = compare(few, app(5, called=[]))            # the frontend asks for nothing any more, so nobody can say
+    assert len(nobody.gone) == 4 and nobody.fixed == [] and not nobody.ok
 
 
 # ── The spec, in as many files as people like ─────────────────────────────────

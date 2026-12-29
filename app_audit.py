@@ -31,10 +31,12 @@ from __future__ import annotations
 
 import ast
 import codecs
+import dataclasses
 import functools
 import json
 import mmap
 import os
+import posixpath
 import re
 from collections import Counter
 from dataclasses import dataclass, field
@@ -52,6 +54,7 @@ SKIP_DIRS = {
 }
 HTTP_METHODS = ("get", "post", "put", "patch", "delete")
 MUTATING = {"POST", "PUT", "PATCH", "DELETE"}
+_ALL_METHODS = [method.upper() for method in HTTP_METHODS]
 MAX_FILE_BYTES = 1_000_000
 TOO_LARGE = "larger than 1 MB"
 NOTHING_TO_READ = "no file in it that this audit can read (Python, JavaScript, TypeScript, SQL or an API spec)"
@@ -89,16 +92,24 @@ class Route:
 
 @dataclass
 class ApiCall:
-    method: str
+    method: str  # "" when the source does not show it
     path: str  # "" when the URL could not be read from the source
     file: str
     line: int
     raw: str = ""
     shape: Optional[shapes.Shape] = None
+    base: str = ""  # what the client puts in front of each address, see _base_of
+    written: List[str] = field(default_factory=list)  # the texts in the source that make the address
+    goes_on: bool = False  # `path` is only how it begins: /api/orders of /api/orders${query}
 
     @property
     def key(self) -> Tuple[str, str]:
         return self.method, normalize_path(self.path)
+
+    @property
+    def elsewhere(self) -> bool:
+        """Whether it may go to another server than this application: one with a name, or one that a setting names."""
+        return self.base.startswith("${") or not _HERE.match(self.raw)
 
 
 @dataclass
@@ -138,6 +149,7 @@ class AppModel:
     # data_access.mark → (the text, the files), and addresses, by their last fixed part → [(the text, the file)].
     loose_statements: Dict[str, Tuple[str, List[str]]] = field(default_factory=dict, repr=False)
     loose_addresses: Dict[str, List[Tuple[str, str]]] = field(default_factory=dict, repr=False)
+    other_servers: int = 0  # frontend requests that go to another server, so there is nothing to compare them with
 
     @property
     def files_read(self) -> int:
@@ -247,6 +259,15 @@ def _bare(parts: Tuple[str, ...]) -> Tuple[str, ...]:
     return _parts(_PREFIX.sub("", "/" + "/".join(parts)))
 
 
+def _may_become(begun: str, path: str) -> bool:
+    """Whether an address that begins like this can go on to that one: /api/order to /api/orders/{id}, and /api to any."""
+    parts = _parts(begun)
+    return any(len(start) <= len(whole) and all(a == b or "{}" in (a, b) for a, b in zip(start[:-1], whole)) and
+               (not start or "{}" in (start[-1], whole[len(start) - 1]) or whole[len(start) - 1].startswith(start[-1]))
+               for start in (parts, _parts(_PREFIX.sub("", "/" + "/".join(parts) + "/")))
+               for whole in (_parts(path), _bare(_parts(path))))
+
+
 def written_for(model: AppModel, path: str) -> Tuple[List[str], List[str]]:
     """Where something is written that this address could be made of, while nobody can see what it is used for: the
     files with the address itself, "/api/orders/" or "/orders/" for /api/orders/{id}, and those with its last words
@@ -260,7 +281,7 @@ def written_for(model: AppModel, path: str) -> Tuple[List[str], List[str]]:
                  for start in range(max(0, last + 1 - len(parts)), last + 1) if address[start:start + len(parts)] == parts]
         if found:
             (whole if "/" in text and any(found) else words).append(file)
-    return whole, words
+    return whole + [c.file for c in model.calls if c.goes_on and _may_become(c.path, path)], words
 
 
 def _note_addresses(model: AppModel, file: str, texts: Iterable[str], seen: Iterable[str] = ()) -> None:
@@ -503,13 +524,34 @@ def _string_constants(trees) -> Dict[str, str]:
     return {k: v for k, v in found.items() if v is not None}
 
 
-def apply_router_prefixes(routes: List[Route], trees) -> None:
+def _imports(trees) -> Dict[Tuple[str, str], Tuple[str, str]]:
+    """(file, a name in it) → the module it is taken from, as a path, and its name there."""
+    found: Dict[Tuple[str, str], Tuple[str, str]] = {}
+    for file, tree in trees:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                module = (node.module or "").replace(".", "/")
+                if node.level:                         # from ..routers import orders
+                    module = posixpath.normpath(posixpath.join(posixpath.dirname(file), "../" * (node.level - 1), module))
+                found.update({(file, a.asname or a.name): (module, a.name) for a in node.names})
+            elif isinstance(node, ast.Import):
+                found.update({(file, a.asname): (a.name.rpartition(".")[0].replace(".", "/"), a.name.rpartition(".")[2])
+                              for a in node.names if a.asname})
+    return found
+
+
+def _module(file: str) -> str:
+    """A Python file by the name an import uses: app/orders.py and app/orders/__init__.py are app/orders."""
+    return re.sub(r"(^|/)__init__$", "", re.sub(r"\.py$", "", file))
+
+
+def apply_router_prefixes(routes: List[Route], trees) -> List[ast.AST]:
     """Give each route its full path: APIRouter(prefix=...) and include_router(..., prefix=...).
 
     Dependencies declared on a router or an include apply to every route under it, so they
-    are added to the route's evidence of an access check.
+    are added to the route's evidence of an access check. Returns where the prefixes stand that were used.
     """
-    constants = _string_constants(trees)
+    constants, imported = _string_constants(trees), _imports(trees)
 
     def text_of(node: Optional[ast.AST]) -> str:
         if node is None:
@@ -529,48 +571,65 @@ def apply_router_prefixes(routes: List[Route], trees) -> None:
                         out.append(f"Depends({name})")
         return out
 
-    own: Dict[Tuple[str, str], Tuple[str, List[str]]] = {}        # (file, variable) → prefix, evidence
-    includes: List[Tuple[str, str, ast.AST, str, List[str]]] = []  # file, parent, child node, prefix, evidence
+    own: Dict[Tuple[str, str], Tuple[Optional[ast.AST], List[str]]] = {}     # (file, variable) → prefix, evidence
+    includes: List[Tuple[str, str, ast.AST, Optional[ast.AST], List[str]]] = []  # file, parent, child node, prefix, evidence
     for file, tree in trees:
         for node in ast.walk(tree):
-            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.value, ast.Call):
+            if isinstance(node, (ast.Assign, ast.AnnAssign)) and isinstance(node.value, ast.Call):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
                 kind = _name(node.value.func).split(".")[-1]
-                if kind in ("APIRouter", "FastAPI", "Blueprint") and isinstance(node.targets[0], ast.Name):
+                if kind in ("APIRouter", "FastAPI", "Blueprint") and len(targets) == 1 and isinstance(targets[0], ast.Name):
                     keyword = "url_prefix" if kind == "Blueprint" else "prefix"
-                    prefix = next((text_of(k.value) for k in node.value.keywords if k.arg == keyword), "")
-                    own[(file, node.targets[0].id)] = (prefix, evidence_of(node.value))
+                    prefix = next((k.value for k in node.value.keywords if k.arg == keyword), None)
+                    own[(file, targets[0].id)] = (prefix, evidence_of(node.value))
             if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
                     and node.func.attr in ("include_router", "register_blueprint") and node.args):
                 keyword = "url_prefix" if node.func.attr == "register_blueprint" else "prefix"
-                prefix = next((text_of(k.value) for k in node.keywords if k.arg == keyword), "")
+                prefix = next((k.value for k in node.keywords if k.arg == keyword), None)
                 includes.append((file, _name(node.func.value), node.args[0], prefix, evidence_of(node)))
+    modules: Dict[str, List[str]] = {}
+    for file, _ in trees:
+        modules.setdefault(_module(file).rpartition("/")[2], []).append(file)
+
+    def routers_in(module: str, name: str, depth: int = 0) -> List[Tuple[str, str]]:
+        """The routers that go by a name in a module, also when it only hands them on from another one."""
+        same = modules.get(module.rpartition("/")[2], [])
+        files = [f for f in same if _module(f) == module] or [f for f in same if _module(f).endswith("/" + module)]
+        return [(f, name) for f in files if (f, name) in own] or [
+            key for f in files if depth < 4 and (f, name) in imported for key in routers_in(*imported[(f, name)], depth + 1)]
 
     def child_key(file: str, node: ast.AST) -> Optional[Tuple[str, str]]:
+        matches: List[Tuple[str, str]] = []
         if isinstance(node, ast.Name):
             if (file, node.id) in own:
                 return file, node.id
-            matches = [k for k in own if k[1] == node.id]
-            return matches[0] if len(matches) == 1 else None
-        if isinstance(node, ast.Attribute):          # items.router → the router in items.py
-            module = _name(node.value).split(".")[-1]
-            matches = [k for k in own if k[1] == node.attr and Path(k[0]).stem == module]
-            return matches[0] if len(matches) == 1 else None
-        return None
+            matches = routers_in(*imported[(file, node.id)]) if (file, node.id) in imported else []
+            matches = matches or [k for k in own if k[1] == node.id]
+        elif isinstance(node, ast.Attribute):          # items.router → the router in items.py
+            module = _name(node.value)
+            if (file, module) in imported:
+                matches = routers_in("/".join(filter(None, imported[(file, module)])), node.attr)
+            matches = matches or [k for k in own if k[1] == node.attr and
+                                  _module(k[0]).rpartition("/")[2] == module.split(".")[-1]]
+        return matches[0] if len(matches) == 1 else None
 
-    parents: Dict[Tuple[str, str], Tuple[Tuple[str, str], str, List[str]]] = {}
+    parents: Dict[Tuple[str, str], Tuple[Optional[Tuple[str, str]], Optional[ast.AST], List[str]]] = {}
     for file, parent, child, prefix, evidence in includes:
         key = child_key(file, child)
         parent_key = (file, parent) if (file, parent) in own else None
         if key is not None and key not in parents:
             parents[key] = (parent_key, prefix, evidence)
+    used: List[ast.AST] = []
 
     def resolve(key, depth: int = 0) -> Tuple[str, List[str]]:
-        prefix, evidence = own.get(key, ("", []))
+        prefix, evidence = own.get(key, (None, []))
+        used.extend([prefix] if prefix is not None else [])
         if key in parents and depth < 8:
             parent_key, include_prefix, include_evidence = parents[key]
+            used.extend([include_prefix] if include_prefix is not None else [])
             above, above_evidence = resolve(parent_key, depth + 1) if parent_key else ("", [])
-            return above + include_prefix + prefix, above_evidence + include_evidence + evidence
-        return prefix, list(evidence)
+            return above + text_of(include_prefix) + text_of(prefix), above_evidence + include_evidence + evidence
+        return text_of(prefix), list(evidence)
 
     for route in routes:
         if not route.router or not route.file.endswith(".py"):
@@ -582,6 +641,7 @@ def apply_router_prefixes(routes: List[Route], trees) -> None:
         for item in evidence:
             if item not in route.auth_evidence:
                 route.auth_evidence.append(item)
+    return used
 
 
 # ── Backend and frontend: JavaScript / TypeScript ─────────────────────────────
@@ -602,7 +662,13 @@ _EXPRESS_DYNAMIC = re.compile(r"\b(\w+)\.(?:get|post|put|patch|delete)\(\s*[A-Za
 _METHOD_OPTION = re.compile(r"\bmethod\s*:\s*['\"`](\w+)['\"`]", re.IGNORECASE)
 # What calls the backend besides fetch: axios, and what is made of it. const http = axios.create({...})
 _MAKES_A_CLIENT = r"(?:axios|ky)\s*\.\s*(?:create|extend)\s*\("
-_NAMED_CLIENT = re.compile(r"([A-Za-z_$][\w$]*)\s*(?::[^=;]{0,100})?=\s*" + _MAKES_A_CLIENT)
+_NAMED_CLIENT = re.compile(r"(?<![\w$])([A-Za-z_$][\w$]*)\s*(?::[^=;]{0,100})?=\s*" + _MAKES_A_CLIENT)
+_TEXT = r"(?P<quote>['\"`])(?P<url>(?:(?!(?P=quote))[^\\\n])*)(?P=quote)"
+_BASE = re.compile(r"\b(?:baseURL|prefixUrl)\s*:\s*" + _TEXT + r"\s*[,})]")
+_BASE_LATER = re.compile(r"(?<![\w$.])([A-Za-z_$][\w$]*)\.defaults\.baseURL\s*=(?!=)\s*(?:" + _TEXT + r"\s*(?:[;,)}]|\n|\Z))?")
+_NO_BASE_SHOWN = "${baseURL}"
+# An address that names no server, or this machine.
+_HERE = re.compile(r"(?!\w+:)|https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?![\w.-])")
 _DEFAULT_EXPORT = re.compile(r"(?:\bexport\s+default|\bmodule\.exports\s*=)\s*(?:(?P<made>" + _MAKES_A_CLIENT + r")|(?P<name>[A-Za-z_$][\w$]*))")
 _IMPORTED = re.compile(r"\bimport\s+(?P<names>[\w$\s{},*]{1,400}?)\s+from\s*['\"](?P<file>[^'\"\n]+)['\"]"
                        r"|\b(?:const|let|var)\s+(?P<taken>[\w$]+|\{[^}]{1,400}\})\s*=\s*require\(\s*['\"](?P<from>[^'\"\n]+)['\"]")
@@ -623,11 +689,15 @@ def _url_path(url: str) -> str:
     return url
 
 
-def js_routes(source: str, filename: str) -> List[Route]:
+def _another_server(address: str) -> bool:
+    return bool(re.match(r"https?://\w", address)) and not _HERE.match(address)
+
+
+def js_routes(source: str, filename: str, clients: Iterable[str] = ()) -> List[Route]:
     routes = []
     for m in _EXPRESS.finditer(source):
         obj, method, _, path, _rest = m.groups()
-        if obj.lower() not in _EXPRESS_OBJECTS and not obj.lower().endswith("router"):
+        if obj in clients or obj.lower() not in _EXPRESS_OBJECTS and not obj.lower().endswith("router"):
             continue  # axios.get("/x", ...) and similar are calls, not routes
         # The whole call, which a formatter may have spread over several lines; the middleware
         # is whatever stands between the path and the handler function.
@@ -653,73 +723,143 @@ def _js_hidden_routes(source: str) -> int:
                 if m.group(1).lower() in _EXPRESS_OBJECTS or m.group(1).lower().endswith("router")])
 
 
-def js_clients(sources: Iterable[Tuple[str, str]]) -> Dict[str, Set[str]]:
-    """The names each file calls the backend by, besides fetch: axios, and what was made of it here or in the file
-    it is imported from."""
-    own: Dict[str, Set[str]] = {}
-    exported: Dict[str, str] = {}                    # file → the name its default export has there, "" for none
+def _base_of(options: str) -> str:
+    """What a client puts in front of every address, by the brackets of axios.create({ baseURL: '/api' }): /api here,
+    "" for nothing, and ${baseURL} when it does not stand there."""
+    given = _BASE.search(options)
+    if given:
+        return given.group("url")
+    nothing = re.match(r"\(\s*[){]", options) and not re.search(r"\bbaseURL\b|\bprefixUrl\b|\.\.\.", options)
+    return "" if nothing else _NO_BASE_SHOWN
+
+
+def js_clients(sources: Iterable[Tuple[str, str]]) -> Dict[str, Dict[str, str]]:
+    """What each file calls the backend by, besides fetch: axios, and what was made of it here or in the file it is
+    imported from. Each name with what stands in front of its addresses, see _base_of."""
     sources = list(sources)
+    later = [(file, m.group(1), m.group("url") if m.group("quote") else _NO_BASE_SHOWN)
+             for file, source in sources for m in _BASE_LATER.finditer(source)]
+    everywhere = next((base for _, name, base in later if name == "axios"), "")
+    own: Dict[str, Dict[str, str]] = {}
+    exported: Dict[str, str] = {}                    # file → what its default export puts in front
+    places: Dict[str, List[Tuple[str, str]]] = {}    # last part of the name an import uses → [(that name, file)]
     for file, source in sources:
-        own[file] = {"axios", *_NAMED_CLIENT.findall(source)}
+        own[file] = {m.group(1): _base_of(shapes._balanced(source, m.end() - 1)) or everywhere
+                     for m in _NAMED_CLIENT.finditer(source)}
+        own[file].update({name: base for f, name, base in later if f == file and name in own[file]}, axios=everywhere)
         for m in _DEFAULT_EXPORT.finditer(source):
-            exported[file] = "axios" if m.group("made") else m.group("name")
+            if m.group("made"):
+                exported[file] = _base_of(shapes._balanced(source, m.end("made") - 1)) or everywhere
+            elif m.group("name") in own[file]:
+                exported[file] = own[file][m.group("name")]
+        place = re.sub(r"(/index)?\.\w+$", "", file)
+        places.setdefault(place.rpartition("/")[2], []).append((place, file))
 
-    @functools.lru_cache(maxsize=None)
-    def called(address: str) -> List[str]:
-        """The files an import may mean: './http' is http.ts or http/index.ts."""
-        name = re.sub(r"\.\w+$", "", address.rstrip("/").split("/")[-1])
-        return [f for f in own if (Path(f).parent.name if Path(f).stem == "index" else Path(f).stem) == name]
+    def meant(file: str, address: str) -> List[str]:
+        """The files an import may mean: './http' is http.ts or http/index.ts beside this file, '@/lib/http' any lib/http."""
+        beside = address.startswith(".")
+        name = posixpath.normpath(posixpath.join(posixpath.dirname(file), address)) if beside else re.sub(r"^[@~][\w-]*/", "", address)
+        name = re.sub(r"(/index)?(\.[cm]?[jt]sx?)?$", "", name)
+        return [f for place, f in places.get(name.rpartition("/")[2], [])
+                if place == name or not beside and "/" in address and place.endswith("/" + name)]
 
-    names = {file: set(found) for file, found in own.items()}
+    names = {file: dict(found) for file, found in own.items()}
     for file, source in sources:
         for m in _IMPORTED.finditer(source):
             address = m.group("file") or m.group("from")
             taken = m.group("names") or m.group("taken")
             whole = re.match(r"\s*([\w$]+)", taken)
-            if whole and (address == "axios" or any(exported.get(f) in own[f] for f in called(address))):
-                names[file].add(whole.group(1))      # import http from './http'
-            for there, _, here in re.findall(r"([\w$]+)\s*((?:\bas\b|:)\s*([\w$]+))?", re.sub(r"^[^{]*", "", taken)):
-                if any(there in own[f] and there != "axios" for f in called(address)):
-                    names[file].add(here or there)   # import { http as api } from './clients'
+            if whole and address == "axios":
+                names[file][whole.group(1)] = everywhere
+                continue
+            for there in meant(file, address):
+                if whole and there in exported:
+                    names[file][whole.group(1)] = exported[there]       # import http from './http'
+                for given, _, here in re.findall(r"([\w$]+)\s*((?:\bas\b|:)\s*([\w$]+))?", re.sub(r"^[^{]*", "", taken)):
+                    if given in own[there] and given != "axios":
+                        names[file][here or given] = own[there][given]  # import { http as api } from './clients'
     return names
 
 
-def js_calls(source: str, filename: str, clients: Iterable[str] = ("axios",)) -> List[ApiCall]:
-    calls = []
+def js_calls(source: str, filename: str, clients: Optional[Dict[str, str]] = None) -> List[ApiCall]:
+    clients, calls = clients or {"axios": ""}, []
 
-    def add(method: str, url: str, at: int, shape: Optional[shapes.Shape] = None) -> None:
+    def add(method: str, address: Tuple[str, List[str]], at: int, shape: Optional[shapes.Shape] = None, base: str = "") -> None:
+        url, written = address
+        if re.match(r"\w+:", url):
+            base = ""                                      # a whole address is asked as it stands
+        elif base and url.startswith("${"):
+            base = _NO_BASE_SHOWN                          # what stands behind the base cannot be told
+        url = f"{base.rstrip('/')}/{url.lstrip('/')}" if base else url
         shape = shape or shapes.Shape(source="the frontend", hidden={"body", "query"})
-        calls.append(ApiCall(method.upper(), _url_path(url), filename, _line(source, at), url[:80], shape))
+        calls.append(ApiCall(method.upper(), _url_path(url), filename, _line(source, at), url, shape, base, written))
 
     for m in _FETCH.finditer(source):
-        options = shapes.options_of(source, m.start())
-        method = (_METHOD_OPTION.search(options) or [None, "GET"])[1]
-        add(method, m.group("url"), m.start(), shapes.call_shape(source, m.start(), m.group("url")))
-    client = r"(?<![\w$])(?:" + "|".join(sorted(map(re.escape, clients))) + ")"
-    direct = re.compile(client + r"\.(" + _METHODS + ")" + _TYPED + r"\(\s*" + _QUOTED, re.IGNORECASE | re.DOTALL)
+        asked = shapes.arguments_of(source, m.start())
+        address = shapes.address_of(asked[0] if asked else "")
+        address = address if address[0] else (m.group("url"), [m.group("url")])
+        add(shapes.method_of(asked[1] if len(asked) > 1 else "") if asked else "", address, m.start(),
+            shapes.call_shape(source, m.start(), address[0]))
+    client = r"(?<![\w$])(?P<client>" + "|".join(sorted(map(re.escape, clients))) + ")"
+    direct = re.compile(client + r"\.(?P<method>" + _METHODS + ")" + _TYPED + r"\(\s*" + _QUOTED, re.DOTALL)
     for m in direct.finditer(source):
-        add(m.group(1), m.group("url"), m.start(), shapes.call_shape(source, m.start(), m.group("url"), m.group(1)))
+        asked = shapes.arguments_of(source, m.start())
+        address = shapes.address_of(asked[0] if asked else "")
+        address = address if address[0] else (m.group("url"), [m.group("url")])
+        add(m.group("method"), address, m.start(), shapes.call_shape(source, m.start(), address[0], m.group("method")),
+            clients[m.group("client")])
+    # axios({ url: '/api/items', method: 'POST' })
+    blocks = []
+    for m in re.finditer(client + r"(?:\.request)?" + _TYPED + r"\(\s*\{", source):
+        block, base = shapes._balanced(source, m.end() - 1), clients[m.group("client")]
+        blocks.append(range(m.end() - 1, m.end() + len(block)))
+        given = shapes.option(block, "url") or ""
+        url, written = shapes.address_of(given)
+        if url and (base or _url_path(url)):
+            add(shapes.method_of(block), (url, written), m.start(), base=base)
+        elif not _another_server(base):
+            calls.append(ApiCall("?", "", filename, _line(source, m.start()), given or f"{m.group('client')}({{...}})"))
     # Generated API clients: client.get({ url: '/api/items' }) and request({ method: 'GET', url: '/api/items' }).
     for m in _CLIENT_CALL.finditer(source):
-        url = _URL_OPTION.search(shapes._balanced(source, m.end() - 1))
-        if url and _url_path(url.group("url")):
-            add(m.group(1), url.group("url"), m.start())
+        found = _URL_OPTION.search(shapes._balanced(source, m.end() - 1))
+        if found and _url_path(found.group("url")):
+            add(m.group(1), (found.group("url"), [found.group("url")]), m.start())
     for m in _METHOD_URL.finditer(source):
-        if _url_path(m.group("url")):
-            add(m.group(1), m.group("url"), m.start())
-    # axios({ url: '/api/items', method: 'POST' })
-    for m in re.finditer(client + r"(?:\.request)?" + _TYPED + r"\(\s*\{", source):
-        block = shapes._balanced(source, m.end() - 1)
-        url, method = _URL_OPTION.search(block), _METHOD_OPTION.search(block)
-        if url and _url_path(url.group("url")):
-            if not _METHOD_URL.search(block):
-                add(method.group(1) if method else "GET", url.group("url"), m.start())
-        else:
-            calls.append(ApiCall("?", "", filename, _line(source, m.start()), block[:80]))
-    dynamic = r"(?:\bfetch|" + client + r"(?:\.(?:" + _METHODS + "|request))?)" + _TYPED + r"\(\s*([A-Za-z_$][^,)\n]*)"
-    for m in re.finditer(dynamic, source, re.IGNORECASE):
-        calls.append(ApiCall("?", "", filename, _line(source, m.start()), m.group(1).strip()[:80]))
+        if _url_path(m.group("url")) and not any(m.start() in block for block in blocks):
+            add(m.group(1), (m.group("url"), [m.group("url")]), m.start())
+    dynamic = r"(?:\bfetch|" + client + r"(?:\.(?:" + _METHODS + "|request))?)" + _TYPED + r"\(\s*(?P<given>[A-Za-z_$][^,)\n]*)"
+    for m in re.finditer(dynamic, source):
+        if not _another_server(clients.get(m.group("client"), "")):
+            calls.append(ApiCall("?", "", filename, _line(source, m.start()), m.group("given").strip()))
     return calls
+
+
+# A value right behind a word, as in /api/orders${query}: it may be a query, and it may be more of the path.
+_GOES_ON = re.compile(r"[^/](?=\$\{)|/(?=\$\{[^}]*$)")  # the second: a text inside the value, and it ends there
+
+
+def _settle_requests(model: AppModel) -> None:
+    """Which routes the requests mean that do not say it whole, now that the routes are known: one whose method is given
+    by a name, one that goes on behind its last word, and one to a server with a name of its own or named by a setting."""
+    keys, calls = {r.key for r in model.routes}, []
+
+    def answered(call: ApiCall) -> bool:
+        return any(_match((method, call.key[1]), keys) for method in ([call.method] if call.method else _ALL_METHODS))
+
+    for call in model.calls:
+        end = _GOES_ON.search(call.path.split("?", 1)[0])
+        if end and not answered(call):
+            shape = dataclasses.replace(call.shape, hidden=call.shape.hidden | {"query"}) if call.shape else None
+            call = dataclasses.replace(call, path=call.path[:end.end()], goes_on=True, shape=shape)
+        known = call.method and not call.elsewhere and not (
+            call.goes_on and any(r.method == call.method and _may_become(call.path, r.path) for r in model.routes))
+        if not call.path or known or answered(call):
+            calls.append(call)
+        elif _another_server(call.raw):
+            model.other_servers += 1
+        else:
+            calls.append(dataclasses.replace(call, path=""))
+    model.calls = calls
 
 
 # ── OpenAPI ───────────────────────────────────────────────────────────────────
@@ -848,11 +988,13 @@ def _split_columns(body: str) -> List[str]:
     return [p.strip() for p in [*parts, current] if p.strip()]
 
 
+def _without_comments(sql: str) -> str:
+    """Line breaks stay, so line numbers stay right."""
+    return re.sub(r"--[^\n]*|/\*.*?\*/", lambda m: " " + "\n" * m.group(0).count("\n"), sql, flags=re.DOTALL)
+
+
 def sql_tables(source: str, filename: str) -> List[Table]:
-    # Comments go first, keeping line breaks so line numbers stay right.
-    source = re.sub(r"--[^\n]*", "", source)
-    source = re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), source, flags=re.DOTALL)
-    tables = []
+    source, tables = _without_comments(source), []
     for m in _CREATE.finditer(source):
         table = Table(m.group(1).split(".")[-1], filename, _line(source, m.start()))
         constraints = []
@@ -901,8 +1043,12 @@ _ALTER = re.compile(
     r"(PRIMARY\s+KEY|FOREIGN\s+KEY|UNIQUE)\s*\(([^)]*)\)(?:\s*REFERENCES\s+[`\"\[]?([\w.]+))?", re.IGNORECASE)
 
 
-# Where a migration file says how to undo itself: -- +goose Down, -- migrate:down, -- rollback
-_WAY_BACK = re.compile(r"^\s*--\s*(?:\+\s*(?:goose|migrate)\s+down|migrate:down|down|rollback)\b", re.IGNORECASE | re.MULTILINE)
+# Where a migration file says how to undo itself: -- +goose Down, -- migrate:down, -- Down Migration. The word alone counts
+# only when a statement follows: "-- Rollback: DROP TABLE orders;" is a note, and so is what stands in the lines below it.
+_WAY_BACK = re.compile(
+    r"^[ \t]*--(?:[ \t]*\+[ \t]*(?:goose|migrate)[ \t]+down\b|[ \t]*migrate:down\b|"
+    r"[-=*# \t]*(?:down|rollback)(?:[ \t]+migration)?(?:[ \t]*:)?[-=*# \t]*$"
+    r"(?=(?:\s*--(?![ \t]*(?:DROP|ALTER|CREATE|DELETE|INSERT|UPDATE|TRUNCATE)\b)[^\n]*\n)*\s*\w))", re.IGNORECASE | re.MULTILINE)
 _ALTERED = re.compile(r"ALTER\s+TABLE\s+(?:ONLY\s+)?(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?[`\"\[]?([\w.]+)[`\"\]]?\s+([^;]*)", re.IGNORECASE)
 _RENAMED = re.compile(r"RENAME\s+(?:COLUMN\s+)?(?!TO\b)[`\"\[]?(\w+)[`\"\]]?\s+TO\s+[`\"\[]?(\w+)", re.IGNORECASE)
 _DROPPED = re.compile(r"DROP\s+(?:COLUMN\s+)?(?:IF\s+EXISTS\s+)?(?!CONSTRAINT\b|PRIMARY\b|FOREIGN\b|INDEX\b|KEY\b)[`\"\[]?(\w+)",
@@ -912,7 +1058,7 @@ _DROPPED = re.compile(r"DROP\s+(?:COLUMN\s+)?(?:IF\s+EXISTS\s+)?(?!CONSTRAINT\b|
 def apply_column_changes(tables: List[Table], source: str) -> None:
     """ALTER TABLE orders ADD COLUMN note TEXT, DROP COLUMN old, RENAME COLUMN a TO b."""
     by_name = {t.name.lower(): t for t in tables}
-    for m in _ALTERED.finditer(re.sub(r"--[^\n]*|/\*.*?\*/", " ", source, flags=re.DOTALL)):
+    for m in _ALTERED.finditer(source):
         table = by_name.get(m.group(1).split(".")[-1].lower())
         for part in _split_columns(m.group(2)) if table else []:
             added = re.match(r"ADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(.+)", part, re.IGNORECASE | re.DOTALL)
@@ -1102,19 +1248,20 @@ def build_model(root_path: str) -> AppModel:
                 for table in sql_tables(node.value, rel):
                     table.line += node.lineno - 1
                     model.tables.append(table)
+    model.tables += sqlmodel_tables(trees)
+    prefixes = apply_router_prefixes(model.routes, trees)
+    for rel, tree in trees:
         paths = [path for _, _, path in _route_decorators(tree)]
         hidden_routes += [rel for path in paths if _const(path) is None]
-        texts = list(data_access.texts(tree, without=[path for path in paths if _const(path) is not None]))
+        texts = list(data_access.texts(tree, without=prefixes + [path for path in paths if _const(path) is not None]))
         written.update((rel, text) for text in texts if data_access.is_sql(text))
         _note_addresses(model, rel, texts)
-    model.tables += sqlmodel_tables(trees)
-    apply_router_prefixes(model.routes, trees)
     _attach_handler_data(model, trees)
     types: Dict[str, Tuple[Dict[str, bool], bool]] = {}
     js_sources: List[Tuple[str, str]] = []
     js_files = [(path, rel, shapes.script(source).code)
                 for path, rel, source in _files(root, JS_ENDINGS, model, lambda r: not _js_test(r))]
-    clients = js_clients([(rel, source) for _, rel, source in js_files])
+    clients = js_clients([(rel, source) for path, rel, source in js_files if not _js_test(path.relative_to(root))])
     for path, rel, source in js_files:
         if path.suffix.lower() in (".ts", ".tsx", ".mts", ".cts", ".vue", ".svelte"):
             for name, value in shapes.ts_types(source).items():
@@ -1123,13 +1270,17 @@ def build_model(root_path: str) -> AppModel:
         if _js_test(path.relative_to(root)):
             continue
         model.names_read.append(rel)
-        routes, calls = js_routes(source, rel), js_calls(source, rel, clients[rel])
-        model.routes += routes
-        model.calls += calls
+        model.routes += js_routes(source, rel, clients[rel])
+        model.calls += js_calls(source, rel, clients[rel])
         hidden_routes += [rel] * _js_hidden_routes(source)
         written.update((rel, text) for text in js_data_access.statements(source))
-        _note_addresses(model, rel, js_data_access.addresses(source), [seen.path for seen in routes + calls if seen.path])
         js_sources.append((rel, source))
+    _settle_requests(model)
+    seen: Dict[str, List[str]] = {}                  # file → the texts whose use is known: a route, or a request with its method
+    for file, texts in [(r.file, [r.path]) for r in model.routes] + [(c.file, c.written) for c in model.calls if c.path and c.method]:
+        seen.setdefault(file, []).extend(texts)
+    for rel, source in js_sources:
+        _note_addresses(model, rel, js_data_access.addresses(source), seen.get(rel, []))
     shapes.resolve_body_types([c.shape for c in model.calls if c.shape], types)
     if any(r.handler_source for r in model.routes):
         js_index = js_data_access.index_functions(js_sources)
@@ -1139,7 +1290,7 @@ def build_model(root_path: str) -> AppModel:
     sql_sources = []
     for _, rel, source in _files(root, (".sql",), model):
         model.names_read.append(rel)
-        source = _WAY_BACK.split(source)[0]
+        source = _without_comments(_WAY_BACK.split(source)[0])
         # A table dropped by this file is gone, unless the file creates it again further down
         # (the usual "DROP TABLE IF EXISTS x; CREATE TABLE x" at the top of a schema).
         created_here = sql_tables(source, rel)
@@ -1147,7 +1298,7 @@ def build_model(root_path: str) -> AppModel:
             name, drop_line = m.group(1).split(".")[-1].lower(), _line(source, m.start())
             model.tables = [t for t in model.tables if t.name.lower() != name]
             created_here = [t for t in created_here if t.name.lower() != name or t.line > drop_line]
-        written.update((rel, text) for text in re.sub(r"--[^\n]*", "", source).split(";") if data_access.is_sql(text))
+        written.update((rel, text) for text in source.split(";") if data_access.is_sql(text))
         sql_sources.append(source)
         model.tables += created_here
     for source in sql_sources:      # a later migration may add a column or a key to a table from an earlier one
@@ -1354,6 +1505,16 @@ def _audit_data_access(model: AppModel, add) -> None:
                     "It may be used by code this audit did not follow, or it may be unused.", _where(table))
 
 
+UNCALLED = "Nothing in the frontend calls"
+MANY_UNCALLED = "backend routes are not called by any frontend request this audit could read"
+
+
+def uncalled_routes(model: AppModel) -> List[Route]:
+    """The backend routes that no frontend request asks for, as far as the audit could read them."""
+    asked = {(m, c.key[1]) for c in model.calls if c.path for m in ([c.method] if c.method else _ALL_METHODS)}
+    return [r for r in model.routes if not _match(r.key, asked) and not OPERATIONAL.match(normalize_path(r.path))]
+
+
 def _find(key: Tuple[str, str], routes: List[Route]) -> Optional[Route]:
     return next((r for r in routes if _match(key, {r.key})), None)
 
@@ -1377,6 +1538,9 @@ def _audit_shapes(model: AppModel, add) -> None:
         for f in shapes.compare_frontend_to_backend(name, call.shape, route.shape, _where(call)):
             if (f.title, f.where) not in seen:
                 seen.add((f.title, f.where))
+                if call.elsewhere:
+                    f.group = "likely" if f.group == "wrong_now" else f.group
+                    f.detail += " The request names its own server, or a setting names it: check that it is this backend."
                 add(f.group, f.title, f.detail, f.where, relies_on=[
                     f"call {call.method} {_show(call.path)}", *rests_on(route), *f.sides(name, "frontend")])
 
@@ -1406,7 +1570,6 @@ def audit(model: AppModel, requirements: Optional[list] = None, links: Optional[
 
     route_keys = {r.key for r in model.routes}
     spec_keys = {o.key for o in model.spec_operations}
-    call_keys = {c.key for c in model.calls if c.path}
 
     # Frontend against backend.
     if model.routes and model.calls:
@@ -1415,13 +1578,14 @@ def audit(model: AppModel, requirements: Optional[list] = None, links: Optional[
             if not call.path:
                 if (call.file, call.raw) not in seen:
                     seen.add((call.file, call.raw))
-                    add("unclear", "A frontend request whose address is built at run time",
-                        f"`{call.raw}` is not a literal address, so it was not checked.", _where(call))
+                    add("unclear", "A frontend request that is put together at run time",
+                        f"`{call.raw[:80]}`: the source does not show the whole address, the server or the method, so it was "
+                        "not checked.", _where(call))
                 continue
             if call.key in seen:
                 continue
             seen.add(call.key)
-            if not _match(call.key, route_keys):
+            if call.method and not _match(call.key, route_keys):
                 other = sorted(m for m, p in route_keys if _match((m, call.key[1]), {(m, p)}))
                 hint = f" The backend defines {', '.join(other)} for that path." if other else ""
                 add("wrong_now", f"The frontend calls {call.method} {_show(call.path)}, which no backend route defines",
@@ -1473,18 +1637,17 @@ def audit(model: AppModel, requirements: Optional[list] = None, links: Optional[
 
     # Backend routes the frontend never uses.
     if model.routes and model.calls:
-        uncalled = [r for r in model.routes if not _match(r.key, call_keys)
-                    and not OPERATIONAL.match(normalize_path(r.path))]
+        uncalled = uncalled_routes(model)
         if len(uncalled) > 5:
             # This many usually means the frontend calls the API in a way this audit cannot read.
             listed = ", ".join(f"{r.method} {r.path}" for r in uncalled[:12])
             more = f" and {len(uncalled) - 12} more" if len(uncalled) > 12 else ""
-            add("unclear", f"{len(uncalled)} backend routes are not called by any frontend request this audit could read",
+            add("unclear", f"{len(uncalled)} {MANY_UNCALLED}",
                 f"{listed}{more}. With this many, the frontend probably calls them through a helper, or "
                 "they serve another client.", _where(uncalled[0]))
         else:
             for route in uncalled:
-                add("unclear", f"Nothing in the frontend calls {route.method} {route.path}",
+                add("unclear", f"{UNCALLED} {route.method} {route.path}",
                     "It may serve another client, or it may be dead code.", _where(route), relies_on=rests_on(route))
 
     _audit_data_access(model, add)
@@ -1583,7 +1746,8 @@ def render_markdown(report: AuditReport) -> str:
         "| Layer | Found |",
         "|---|---|",
         f"| Backend routes | {len(m.routes)} |",
-        f"| Frontend API calls | {len([c for c in m.calls if c.path])} |",
+        f"| Frontend API calls | {len([c for c in m.calls if c.path])}"
+        + (f", and {m.other_servers} to other servers, not compared" if m.other_servers else "") + " |",
         f"| Operations in the API spec | {len(m.spec_operations)} |",
         f"| Database tables | {len(m.tables)} |",
         *([f"| Requirements linked to code | {report.requirements.linked} of {report.requirements.total} |"]

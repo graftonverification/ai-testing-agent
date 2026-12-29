@@ -164,8 +164,14 @@ files or Python strings, SQLAlchemy models), then reports where they disagree:
   fetched by id with no sign that the caller owns it; SQL built by inserting a function
   argument into the text; a GET that changes data; a route missing from the spec; a table with no primary
   key; an `_id` column with no foreign key.
-- **Unclear:** things the audit could not decide, for a person to look at.
+- **Unclear:** things the audit could not decide, for a person to look at. For example a
+  frontend request whose address, server or method is not written in the source.
 - **Not examined:** stated every time, including any layer it did not find.
+
+The address of a request may be put together: `'/orders/' + id`, a template text, or a path
+behind the `baseURL` of a client. A request to another server by name is left out, and the
+report says how many there were. If a setting names the server of a client, nothing about its
+requests is "wrong now", because they may go to another backend.
 
 Add your requirements to check the code against them:
 

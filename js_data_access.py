@@ -27,7 +27,7 @@ MAX_DEPTH = 4
 
 _FUNCTION = re.compile(r"\b(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)\s*(?:<[^>(]*>)?\s*\(")
 _ARROW = re.compile(r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;]{0,200}?)?=\s*(?:async\s*)?(?:<[^>(]*>\s*)?\(")
-_METHOD = re.compile(r"^\s*(?:public\s+|private\s+|protected\s+|static\s+|async\s+)*([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*(?::\s*[^{;]+)?\{",
+_METHOD = re.compile(r"^[ \t]*(?:public\s+|private\s+|protected\s+|static\s+|async\s+)*([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*(?::\s*[^{;]+)?\{",
                      re.MULTILINE)
 _PRISMA = re.compile(
     r"\b(?:this\.)?(?:prisma|db|tx|client|prismaClient)\.([A-Za-z_$][\w$]*)\."
@@ -89,6 +89,8 @@ def _words(source: str) -> Set[str]:
 
 
 _PLUS = re.compile(r"\s*\+\s*")
+_MORE = re.compile(r"\s*\+(?!\s*['\"`])")
+_SQL_BEGINS = re.compile(r"\s*(?:SELECT|INSERT\s+INTO|UPDATE|DELETE\s+FROM|WITH)\b")
 # <Link to="/orders">, <Route path="/orders">, router.push("/orders"): a page of the frontend, not the backend.
 _A_PAGE = re.compile(r"(?:(?<!const )(?<!let )(?<!var )\b(?:to|href|path)\s*=\s*\{?|\b(?:navigate|redirect|revalidatePath|push|replace)\()\s*\Z")
 
@@ -162,7 +164,10 @@ def handler_data(body: str, file: str, line: int, index: FunctionIndex) -> data_
                 filters=list(dict.fromkeys(filters)), sql=False))
             data.names.update(keys)
             data.checked.update(filters)
-        for begin, _, value in _whole_texts(text):
+        for begin, end, value in _whole_texts(text):
+            more = "{}" if _MORE.match(text, end) else ""            # 'SELECT ' + FIELDS + ' FROM orders'
+            if _SQL_BEGINS.match(value) and data_access.is_open(_filled(value) + more):
+                data.unreadable.add((where, start_line + text.count("\n", 0, begin)))
             if not data_access._IS_SQL.match(value) and not (
                     data_access._IS_SQL_ANY_CASE.match(value)
                     and re.search(r"\b(query|execute|raw|run|all|get|prepare|sql)\w*\s*[(`]\s*$", text[max(0, begin - 80):begin])):

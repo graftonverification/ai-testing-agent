@@ -1,10 +1,12 @@
 """Request and response shapes compared between the layers (roadmap stage 4, third step)."""
 
 import ast
+import time
 
 import pytest
 
 import app_audit
+import js_data_access
 import shapes
 
 
@@ -260,3 +262,32 @@ def test_a_parameter_is_missing_only_if_the_whole_query_is_written_out(tmp_path,
     report = _report(tmp_path, f"export const find = (more) => fetch({address})\n", backend)
     title = "GET /find: the frontend does not send the query parameter `q`, which the backend requires"
     assert (title in _titles(report, "wrong_now")) == missing
+
+
+@pytest.mark.parametrize("words", [
+    "Choose a picture (image/*)", "Choose a file, */* is allowed", "Press ` to choose", "Don't need it?", "5' wide", "l'été n'est pas", "under /orders/*", "a ) b ] c }", "50 / 2",
+])
+def test_the_words_of_a_page_are_not_code(words):
+    page = (f"<p>{words}</p> <button onClick={{() => fetch(`/api/orders/${{id}}`, {{ method: 'DELETE' }})}}>Remove</button>\n"
+            "/* then *//* the other */ const add = (title) => fetch('/api/orders', { method: 'POST' }); // ask 'them'\n")
+    calls = app_audit.js_calls(shapes.script(page).code, "Orders.jsx")
+    assert [(c.method, c.path) for c in calls] == [("DELETE", "/api/orders/${id}"), ("POST", "/api/orders")]
+
+
+@pytest.mark.parametrize("line, texts", [
+    ("return'a'", ["a"]), ("case'a':", ["a"]), ("import a from'b';", ["b"]), ("x = {'a':1, \"b\":'c'}", ["a", "b", "c"]), ("sql`SELECT 1`; css `b`", ["SELECT 1", "b"]),
+    ("the users' list 'a'", ["a"]), ("a /* never closed f('b')", ["b"]), ("/**/f('a')", ["a"]), ("/*/ 'a' */ f('b')", ["b"]),
+])
+def test_where_a_text_begins(line, texts):
+    script = shapes.script(line)
+    assert [line[begin:end].strip("'\"`") for begin, end in script.texts] == texts
+
+
+@pytest.mark.parametrize("text", ["(" * 60000 + "}" * 60000, "([{" * 30000 + ")" * 30000, "x /* y " * 30000, "a'" * 60000, "a ` b " * 60001, "\n" * 200000, "a" * 200000])
+def test_a_long_file_is_read_at_once(text):
+    begin = time.time()
+    code = shapes.script(text).code
+    app_audit.js_clients([("a.js", code)])
+    app_audit.js_calls(code, "a.js")
+    js_data_access.index_functions([("a.js", code)])
+    assert time.time() - begin < 20

@@ -43,7 +43,7 @@ _INPUTS = {"requirements": "No requirements were given (--requirements). The ear
            "links": "No links file was given (--links). The earlier audit had one.",
            "permissions": "No permissions table was given (--permissions). The earlier audit had one."}
 # What the source does not show, of the whole application (see app_audit.AppModel.unreadable).
-WHOLE = {"requests": "{} more frontend request(s) whose address is not written in the source.",
+WHOLE = {"requests": "{} more frontend request(s) whose address, server or method is not written in the source.",
          "statements": "{} more place(s) in the backend where the database statement could not be followed.",
          "routes": "{} more backend route(s) whose address is not written where the route is declared."}
 
@@ -89,6 +89,7 @@ def _as_dict(finding) -> dict:
 # name → [where it is seen, where it may be unseen], as file → number of places. Of an address there is a third: where
 # only its last words stand.
 Sights = Dict[str, List[Dict[str, int]]]
+_ANY = "any method: "      # in front of a file: the requests to this address, whatever their method
 _SPELLED_OUT = re.compile(r"(frontend|backend|spec) (body|query|response)(?:\((.*?)\))? (\S+) (.*)", re.DOTALL)
 
 
@@ -96,7 +97,7 @@ def sights(model, names: Iterable[str]) -> Sights:
     """Where this audit sees the things that findings are about (Finding.relies_on), and where they may be unseen.
 
         route GET /api/orders     the routes that answer it / where this address is written for no known purpose / its words
-        call GET /api/orders      the requests to this address, whatever their method / the same / the same
+        call GET /api/orders      the requests that ask this, and _ANY those to this address / the same / the same
         sql 4a0c...               where a route runs this statement / where it is written, and no route was seen to run it
         rows GET /orders orders   where this route uses the table / where a statement about the table is written that no
                                   route was seen to run, or the route when its code still names the table and nothing
@@ -139,8 +140,10 @@ def sights(model, names: Iterable[str]) -> Sights:
         if kind == "operation":
             return [o.file for o in operations.get((method, bare(path)), [])], []
         if kind in ("route", "call"):
-            seen = routes.get((method, bare(path)), []) if kind == "route" else calls.get(bare(path), [])
-            return ([item.file for item in seen], *app_audit.written_for(model, path))
+            here = calls.get(bare(path), [])
+            seen = ([r.file for r in routes.get((method, bare(path)), [])] if kind == "route" else
+                    [c.file for c in here if c.method == method] + [_ANY + c.file for c in here])
+            return (seen, *app_audit.written_for(model, path))
         if kind in ("rows", "handler"):
             path, _, table = path.rpartition(" ") if kind == "rows" else (path, "", "")
             done = [r for r in routes.get((method, bare(path)), []) if r.data]
@@ -169,7 +172,7 @@ def perhaps_hidden(finding: dict, then: Sights, now: Sights) -> List[str]:
         return sorted(Counter(after) - Counter(before)) if sum(after.values()) > sum(before.values()) else []
 
     def fewer(name: str) -> List[str]:
-        return sorted(Counter(then[name][0]) - Counter(now[name][0]))
+        return sorted({file.replace(_ANY, "", 1) for file in Counter(then[name][0]) - Counter(now[name][0])})
 
     def in_all(kind: str) -> str:
         return WHOLE[kind].format(max(1, sum(now[kind][1].values()) - sum(then[kind][1].values())))
@@ -481,7 +484,12 @@ def compare(report, baseline: Baseline) -> Change:
                 del known[same]           # the same finding twice in a file counts twice
                 unchanged[finding["group"]] += 1
     missing = [f for known in by_key.values() for f in known]
+    many = " ".join(f["detail"] for f in missing if f["title"].endswith(app_audit.MANY_UNCALLED))
     for finding in unmatched:
+        _, unused, route = finding["title"].partition(f"{app_audit.UNCALLED} ")
+        if unused and re.search(rf"{re.escape(route)}(,|\.| and \d+ more)", many):
+            unchanged[finding["group"]] += 1                                   # one finding named it before, among many
+            continue
         same = next((f for f in missing if same_fault(f, finding, now, model.root)), None)
         if same is not None:
             missing.remove(same)
@@ -514,9 +522,12 @@ def compare(report, baseline: Baseline) -> Change:
     dropped = no_longer_asked(report, [q for q in before.asked if (
         "permissions" if q.startswith("permissions table: ") else "requirements") in report.inputs])
     hidden: List[str] = []
+    uncalled = {_plain(f"{app_audit.UNCALLED} {r.method} {r.path}") for r in app_audit.uncalled_routes(model) if model.calls}
     for finding in missing:
         if any(_said_otherwise(finding, f) for f in current):
             continue                      # two findings said it before, and one still does
+        if _plain(finding["title"]) in uncalled or uncalled and finding["title"].endswith(app_audit.MANY_UNCALLED):
+            continue                      # said of each route before and of many at once now, or the other way round
         traces = perhaps_hidden(finding, before.sights, now)
         hidden += traces
         lost = everywhere or traces or (finding["asked_by"] and no_longer_asked(report, [finding["asked_by"]]))

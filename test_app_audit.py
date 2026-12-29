@@ -4,6 +4,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 import app_audit
 
 DEMO = Path(__file__).resolve().parent / "examples" / "audit-demo"
@@ -61,7 +63,7 @@ def test_planted_problems_are_found_and_sorted():
         "Table order_events has no primary key",
     ]
     assert _titles(report, "unclear") == [
-        "A frontend request whose address is built at run time",
+        "A frontend request that is put together at run time",
         "Nothing in the frontend calls POST /api/admin/reindex",
         "No route reads or writes table `customers`",
         "No route reads or writes table `addresses`",
@@ -231,3 +233,35 @@ def test_one_guarded_route_means_the_others_are_gaps_not_a_design_choice(tmp_pat
 def test_a_single_open_route_does_not_raise_the_question(tmp_path):
     report = _fastapi_app(tmp_path, routes=("post('/feedback')", "get('/items')"))
     assert OPEN_TITLE not in _titles(report, "unclear")
+
+
+@pytest.mark.parametrize("main, first, second, handed_on", [
+    ("from .routers.orders import router as first\nfrom .routers.items import router as second", "first", "second", ""),
+    ("from .routers import orders as one, items as two", "one.router", "two.router", ""),
+    ("from app.routers import orders, items", "orders.router", "items.router", ""),
+    ("import app.routers.orders as one\nimport app.routers.items as two", "one.router", "two.router", ""),
+    ("from app.routers import first, second", "first", "second", "from .orders import router as first\nfrom .items import router as second\n"),
+])
+def test_a_router_keeps_its_prefix_under_any_name(tmp_path, main, first, second, handed_on):
+    files = {"app/routers/orders.py": "from fastapi import APIRouter\nrouter = APIRouter(prefix='/orders')\n@router.get('/{id}')\ndef one(id): ...\n",
+             "app/routers/items.py": "from fastapi import APIRouter\nrouter: APIRouter = APIRouter(prefix='/items')\n@router.get('/{id}')\ndef one(id): ...\n",
+             "app/routers/__init__.py": handed_on,
+             "app/main.py": f"from fastapi import FastAPI\n{main}\napp = FastAPI()\napp.include_router({first}, prefix='/api')\napp.include_router({second}, prefix='/shop')\n"}
+    for name, text in files.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(text)
+    model = app_audit.build_model(str(tmp_path))
+    assert sorted(r.path for r in model.routes) == ["/api/orders/{id}", "/shop/items/{id}"]
+    assert model.loose_addresses == {}, "a prefix that a route uses is not an address of its own"
+
+
+@pytest.mark.parametrize("text, tables", [
+    ("CREATE TABLE a (id INT);\n-- %s\nCREATE TABLE b (id INT);\n" % mark, 1) for mark in
+    ("Down", "==== DOWN ====", "Down Migration", "rollback:", "+goose Down", " + migrate down", "migrate:down", "Rollback\n-- takes it away again")
+] + [
+    ("CREATE TABLE a (id INT);\n-- %s\nCREATE TABLE b (id INT);\n" % note, 2) for note in
+    ("Down payments", "Rollback: DROP TABLE a;", "Rollback\n-- DROP TABLE a;", "changes: down", "rollback drop table a;", "\n/* DROP TABLE a; */")
+] + [("-- Down\n" + "-- " * 5000, 0), ("-- down" + " " * 50000 + "x\nCREATE TABLE a (id INT);\n", 1)])
+def test_a_migration_is_read_up_to_its_way_back(tmp_path, text, tables):
+    (tmp_path / "001.sql").write_text(text)
+    assert len(app_audit.build_model(str(tmp_path)).tables) == tables

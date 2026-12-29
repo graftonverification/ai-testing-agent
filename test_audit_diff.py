@@ -307,7 +307,7 @@ def _move_the_statements(app):
 
 
 @pytest.mark.parametrize("hide, relied_on, said", [
-    (_move_the_addresses, "call ", "more frontend request(s) whose address is not written in the source."),
+    (_move_the_addresses, "call ", "more frontend request(s) whose address, server or method is not written in the source."),
     (_move_the_statements, "rows ",
      "more place(s) in the backend where the database statement could not be followed."),
 ])

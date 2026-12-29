@@ -361,11 +361,14 @@ def operation_shape(operation: dict, path_item: dict, spec: object) -> Shape:
 # ── Frontend ──────────────────────────────────────────────────────────────────
 
 _PAIRS = {"(": ")", "{": "}", "[": "]"}
-# No two parts of it can match the same letters, so a quote that is never closed costs no time. A quote
-# in the words of a page (Don't) opens a text that would have to end on the same line.
+# No two parts of it can match the same letters, so a quote that is never closed costs no time.
 _PIECE = re.compile(r"""(?P<text>'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"|`(?:[^`\\]|\\.)*`)
-                        |(?P<comment>(?<!:)//[^\n]*|/\*.*?(?:\*/|\Z))|(?P<slash>/)|(?P<bracket>[(){}\[\]])""", re.DOTALL | re.VERBOSE)
+                        |(?P<alone>`)|(?P<comment>(?<!:)//[^\n]*|/\*)|(?P<slash>/)|(?P<bracket>[(){}\[\]])""", re.DOTALL | re.VERBOSE)
+# The words after which a text may stand. After another one, a quote is part of the words of a page: Don't, or: Press ` to stop
+_BEFORE_TEXT = re.compile(r"(?<![\w$.])(?:return|case|typeof|from|import|export|in|of|else|default|throw|await|yield|as|is|extends|"
+                          r"keyof|void|delete|new|do)\Z")
 _REGEX = re.compile(r"/(?:[^/\\\[\n]|\\.|\[(?:[^\]\\\n]|\\.)*\])+/")
+_ONE_TEXT = re.compile(r"(['\"`])((?:(?!\1)[^\\]|\\.)*)\1", re.DOTALL)
 _BEFORE_REGEX = re.compile(r"(?:[(,=:\[!&|?{;]|=>|\b(?:return|typeof|case))\s*\Z")
 
 
@@ -379,10 +382,29 @@ class Script:
 
 @functools.lru_cache(maxsize=64)
 def script(source: str) -> Script:
+    whole, alone = _take_apart(source)
+    # When nothing closes the last ` of a file, one of those before it stands in the words of a page.
+    return _take_apart(source, page=True)[0] if alone else whole
+
+
+def _in_words(source: str, start: int, page: bool) -> bool:
+    """Whether the quote here is part of the words of a page: Don't, and in a file with an odd one also: Press ` to stop."""
+    behind = start - 1
+    while page and source[start] == "`" and behind > 0 and source[behind] == " ":
+        behind -= 1
+    if source[start] == "`" and behind == start - 1:                 # gql`...` is code
+        return False
+    return behind >= 0 and source[behind].isalnum() and not _BEFORE_TEXT.search(source, max(0, behind - 12), behind + 1)
+
+
+def _take_apart(source: str, page: bool = False) -> Tuple[Script, bool]:
+    """A script in its parts, and whether a ` was left that nothing closes."""
     out: List[str] = []
     texts: List[Tuple[int, int]] = []
     closed: Dict[int, int] = {}
     opened: List[int] = []
+    waiting = {close: 0 for close in _PAIRS.values()}
+    last_end, alone = source.rfind("*/"), False
     pos = copied = 0
     while True:
         piece = _PIECE.search(source, pos)
@@ -390,21 +412,34 @@ def script(source: str) -> Script:
             break
         start, pos = piece.span()
         if piece.lastgroup == "text":
+            if _in_words(source, start, page):
+                pos = start + 1
+                continue
             texts.append((start, pos))
+        elif piece.lastgroup == "alone":
+            alone = True
         elif piece.lastgroup == "comment":
-            out += [source[copied:start], re.sub(r"[^\n]", " ", piece.group())]
+            if piece.group() == "/*":
+                # Not in image/* or */* in the words of a page, unless another comment ends right here.
+                if pos > last_end or start and start != copied and re.match(r"[\w*/]", source[start - 1]):
+                    continue
+                pos = source.find("*/", pos) + 2
+            out += [source[copied:start], re.sub(r"[^\n]", " ", source[start:pos])]
             copied = pos
         elif piece.lastgroup == "slash":             # a division, the end of a tag, or a regular expression
             regex = _REGEX.match(source, start) if _BEFORE_REGEX.search(source, max(0, start - 40), start) else None
             pos = regex.end() if regex else pos
         elif piece.group() in _PAIRS:
             opened.append(start)
+            waiting[_PAIRS[piece.group()]] += 1
         else:                                        # what was opened since and never closed is not code
-            at = next((i for i in range(len(opened) - 1, -1, -1) if _PAIRS[source[opened[i]]] == piece.group()), None)
-            if at is not None:
-                closed[opened[at]] = pos
-                del opened[at:]
-    return Script("".join(out + [source[copied:]]), tuple(texts), closed)
+            while waiting[piece.group()]:
+                begin = opened.pop()
+                waiting[_PAIRS[source[begin]]] -= 1
+                if _PAIRS[source[begin]] == piece.group():
+                    closed[begin] = pos
+                    break
+    return Script("".join(out + [source[copied:]]), tuple(texts), closed), alone
 
 
 def _balanced(source: str, start: int) -> str:
@@ -500,13 +535,52 @@ def object_keys(literal: str) -> Tuple[Optional[List[str]], bool]:
     return keys, spread
 
 
-def options_of(source: str, call_start: int) -> str:
-    """What fetch(address, {...}) is told besides the address, without what stands inside its own objects."""
+def arguments_of(source: str, call_start: int) -> List[str]:
+    """What stands between the commas of a call: fetch('/orders', {...}) → '/orders' and {...}. Nothing when it never ends."""
     call = _balanced(source, source.find("(", call_start))
-    options = [part.strip() for part in _split_top(call[1:-1], ",")][1:2]
-    if not options or not options[0].startswith("{"):
-        return ""
-    return ", ".join(part for part in _split_top(options[0][1:-1], ","))
+    return [part.strip() for part in _split_top(call[1:-1], ",")] if call else []
+
+
+def option(literal: str, name: str) -> Optional[str]:
+    """What an object literal gives under a name: of {method: 'POST', url} the method is 'POST', and the url is url."""
+    for part in _split_top(literal[1:-1], ","):
+        given = re.fullmatch(rf"\s*(['\"]?){name}\1\s*(?::(.*))?", part, re.DOTALL)
+        if given:
+            return (given.group(2) or name).strip()
+    return None
+
+
+def method_of(options: str) -> str:
+    """The method that the options of a request ask for: GET when they name none, "" when nobody can tell."""
+    if not options:
+        return "GET"
+    literal = _balanced(options, 0)
+    method = re.sub(r"\s+as\s+\w+$", "", option(literal, "method") or "")          # 'POST' as const
+    if not method:
+        return "GET" if literal and not any(p.strip().startswith("...") for p in _split_top(literal[1:-1], ",")) else ""
+    text = _ONE_TEXT.fullmatch(method)
+    return text.group(2) if text and text.group(2).isalpha() else ""
+
+
+def address_of(expression: str) -> Tuple[str, List[str]]:
+    """The address that an expression makes, and the texts it is written in: '/orders/' + id + '/items' makes
+    /orders/${id}/items. A value behind anything but a / may be a query, so what follows it is left out."""
+    whole, texts, value = "", [], True
+    for part in _split_top(expression, "+"):
+        text = _ONE_TEXT.fullmatch(part.strip())
+        if text:
+            texts = texts + [text.group(2)] if value else texts[:-1] + [texts[-1] + text.group(2)]
+            whole += text.group(2)
+        elif whole:
+            names = re.findall(r"[A-Za-z_$][\w$]*", re.sub(r"\.\w+\(\)\s*$", "", part))       # id.toString() is id
+            known = whole.endswith("/") or "?" in whole
+            whole += "${" + (names[-1] if names else "") + "}"
+            if not known:
+                break
+        else:
+            break
+        value = not text
+    return whole, texts
 
 
 def call_shape(source: str, call_start: int, url: str, axios_method: str = "") -> Shape:
