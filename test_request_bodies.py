@@ -1,5 +1,6 @@
 """Request bodies from the API spec, and what the second live trial (FastAPI on PostgreSQL) showed."""
 
+import datetime
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -88,6 +89,12 @@ def test_specs_it_cannot_follow_give_no_body_and_no_crash(tmp_path):
         {"in": "body", "schema": {"type": "object", "required": ["name"],
                                   "properties": {"name": {"type": "string"}}}}]}}}}
     assert request_bodies.from_spec(swagger) == {"POST /v2/pets": {"json": {"name": "audit-probe"}}}
+    # A mistake in one operation leaves the others their bodies, and a date stays something a test can send.
+    mixed = {"paths": {1: "x", "/a": {200: {}, "post": {"requestBody": {"content": {"application/json": {"schema": ["x"]}}}}},
+                       "/b": {"post": {"requestBody": {"content": {"application/json": {"schema": {
+                           "type": "object", "required": ["day"], "properties": {
+                               "day": {"type": "string", "example": datetime.date(2026, 1, 1)}}}}}}}}}}
+    assert request_bodies.from_spec(mixed)["POST /b"] == {"json": {"day": "2026-01-01"}}
     file = tmp_path / "openapi.json"
     file.write_text(json.dumps(SPEC))
     assert request_bodies.load(str(file))[0]["openapi"] == "3.1.0"

@@ -23,15 +23,17 @@ We love contributions from the community. Whether you're fixing a bug, adding a 
 There are many ways to contribute to AI Testing Agent:
 
 ### 🐛 Report Bugs
-Found a bug? Please [open an issue](https://github.com/yourusername/ai-testing-agent/issues/new?template=bug_report.md) with:
+Found a bug? Please [open an issue](https://github.com/graftonverification/ai-testing-agent/issues/new?template=bug_report.md) with:
 - Clear description of the problem
 - Steps to reproduce
 - Expected vs actual behavior
 - Your environment (OS, Python version, etc.)
 - Error messages or logs
 
+Found a **security problem**? Please do not open an issue for it. Tell us by email: [SECURITY.md](SECURITY.md).
+
 ### 💡 Suggest Features
-Have an idea? We'd love to hear it! [Open a feature request](https://github.com/yourusername/ai-testing-agent/issues/new?template=feature_request.md) with:
+Have an idea? We'd love to hear it! [Open a feature request](https://github.com/graftonverification/ai-testing-agent/issues/new?template=feature_request.md) with:
 - Clear description of the feature
 - Why it would be useful
 - Example use cases
@@ -82,7 +84,7 @@ git clone https://github.com/YOUR_USERNAME/ai-testing-agent.git
 cd ai-testing-agent
 
 # Add upstream remote
-git remote add upstream https://github.com/yourusername/ai-testing-agent.git
+git remote add upstream https://github.com/graftonverification/ai-testing-agent.git
 
 # Verify remotes
 git remote -v
@@ -360,7 +362,7 @@ git push origin feature/your-feature-name
 
 ### 4. Submit Pull Request
 
-1. Go to the [repository on GitHub](https://github.com/yourusername/ai-testing-agent)
+1. Go to the [repository on GitHub](https://github.com/graftonverification/ai-testing-agent)
 2. Click "Pull Requests" → "New Pull Request"
 3. Click "compare across forks"
 4. Select your fork and branch
@@ -409,7 +411,7 @@ We are committed to providing a welcoming and inclusive environment for everyone
 
 ### Enforcement
 
-Instances of unacceptable behavior may be reported via [GitHub Issues](https://github.com/dannicolau7/ai-testing-agent/issues). All complaints will be reviewed and investigated.
+Instances of unacceptable behavior may be reported via [GitHub Issues](https://github.com/graftonverification/ai-testing-agent/issues). All complaints will be reviewed and investigated.
 
 ---
 
@@ -479,12 +481,12 @@ Looking to contribute but not sure where to start? Here are areas where we'd lov
 
 ### 🐛 Always Needed
 
-- Bug fixes (check [open issues](https://github.com/yourusername/ai-testing-agent/issues?q=is%3Aissue+is%3Aopen+label%3Abug))
+- Bug fixes (check [open issues](https://github.com/graftonverification/ai-testing-agent/issues?q=is%3Aissue+is%3Aopen+label%3Abug))
 - Documentation improvements
 - Test coverage improvements
 - Code cleanup and refactoring
 
-**Don't see something you want to work on?** [Open an issue](https://github.com/yourusername/ai-testing-agent/issues/new) to discuss it!
+**Don't see something you want to work on?** [Open an issue](https://github.com/graftonverification/ai-testing-agent/issues/new) to discuss it!
 
 ---
 
@@ -492,8 +494,8 @@ Looking to contribute but not sure where to start? Here are areas where we'd lov
 
 ### Get Help
 
-- **GitHub Issues:** [Report bugs or request features](https://github.com/dannicolau7/ai-testing-agent/issues)
-- **GitHub Discussions:** [Ask questions and share ideas](https://github.com/dannicolau7/ai-testing-agent/discussions)
+- **GitHub Issues:** [Report bugs or request features](https://github.com/graftonverification/ai-testing-agent/issues)
+- **GitHub Discussions:** [Ask questions and share ideas](https://github.com/graftonverification/ai-testing-agent/discussions)
 - **Stack Overflow:** Tag questions with `ai-testing-agent`
 
 ### Resources
@@ -542,6 +544,6 @@ Your contributions make AI Testing Agent better for everyone. Whether it's code,
 
 Made with ❤️ by the AI Testing Agent Community
 
-[Star on GitHub](https://github.com/dannicolau7/ai-testing-agent) • [Report Bug](https://github.com/dannicolau7/ai-testing-agent/issues) • [Request Feature](https://github.com/dannicolau7/ai-testing-agent/issues)
+[Star on GitHub](https://github.com/graftonverification/ai-testing-agent) • [Report Bug](https://github.com/graftonverification/ai-testing-agent/issues) • [Request Feature](https://github.com/graftonverification/ai-testing-agent/issues)
 
 </div>

@@ -37,7 +37,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Sequence
 
-_OUTCOME = re.compile(r"^(PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\s+(\S+)", re.MULTILINE)
+# "FAILED tests/test_a.py::test_x[a - b] - AssertionError: ...": the last part is not of the name.
+_OUTCOME = re.compile(r"^(PASSED|FAILED|ERROR|XFAIL|XPASS) (.+?::[^\[\n]*?(?:\[.*?\])?)(?: - .*)?$", re.MULTILINE)
+# "SKIPPED [2] tests/test_a.py:12: the reason": pytest gives the place and how many, not the names.
+_SKIPPED = re.compile(r"^SKIPPED \[(\d+)\] (.+?): ", re.MULTILINE)
 
 
 @dataclass
@@ -48,6 +51,11 @@ class ValidationResult:
     failing: List[str] = field(default_factory=list)
     skipped: List[str] = field(default_factory=list)
     problem: str = ""  # set when the runs themselves could not be completed
+
+    @property
+    def passed(self) -> List[str]:
+        """The tests that passed in the normal run."""
+        return self.validated + self.not_validating + self.no_request
 
     @property
     def assessed(self) -> int:
@@ -76,7 +84,7 @@ def _key(nodeid: str) -> str:
 
 def _outcomes(output: str) -> Dict[str, str]:
     """Outcome per test. Lines without "::" are files that failed to load, not tests."""
-    return {nodeid: outcome for outcome, nodeid in _OUTCOME.findall(output) if "::" in nodeid}
+    return {nodeid: outcome for outcome, nodeid in _OUTCOME.findall(output)}
 
 
 def validate_tests(paths: Sequence[str], timeout: int = 300) -> ValidationResult:
@@ -85,9 +93,12 @@ def validate_tests(paths: Sequence[str], timeout: int = 300) -> ValidationResult
     base_env = dict(os.environ)
     base_env.pop("ATA_TAMPER_REPORT", None)
 
-    normal = _outcomes(_run(paths, [], base_env, timeout))
+    output = _run(paths, [], base_env, timeout)
+    normal = _outcomes(output)
+    result.skipped = [place for count, place in _SKIPPED.findall(output) for _ in range(int(count))]
     if not normal:
-        result.problem = "no tests ran: check the paths, or run pytest on them directly"
+        result.problem = ("every test was skipped" if result.skipped else
+                          "no tests ran: check the paths, or run pytest on them directly")
         return result
 
     with tempfile.TemporaryDirectory() as tmp:

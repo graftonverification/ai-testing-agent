@@ -115,6 +115,29 @@ def test_a_start_page_that_is_down_is_wrong_now(site):
     assert _titles(dead, "wrong_now") == ["The page / did not load"]
 
 
+def test_a_page_is_known_again_by_what_was_asked_for_and_where_it_led():
+    def page(url, landed="", status=200):
+        return browser_audit.PageSeen("http://x" + url, status, landed="http://x" + (landed or url))
+
+    assert page("/orders/1042?tab=items&page=2").name == "/orders/{id}?page&tab"
+    assert page("/orders/42/lines/3f2504e0-4f89-11d3-9a0c-0305e82c3301").name == "/orders/{id}/lines/{id}"
+    assert page("/v2/deadbeef/2026-plan").name == "/v2/deadbeef/2026-plan", "not every number is an id"
+    assert page("/account", "/login?next=%2Faccount").name == "/account → /login?next"
+    assert page("/account", status=500).name == "/account → ?" and page("/account", status=0).name == "/account → ?"
+
+
+def test_pages_of_an_earlier_run_are_opened_again(site):
+    url, _ = site
+    # Nothing links to /orders/7 or /gone. A page limit of one leaves the links of the start page unopened.
+    seen = browser_audit.browse(url + "/help", max_pages=1, again=["/orders", "/help", "/gone", "/gone/7"])
+    assert [browser_audit._path(p.url) for p in seen.pages] == ["/help", "/orders"], "each page once, and the limit still holds"
+    assert seen.gone == ["/gone"], "with an id in its address, only the row may be gone"
+    titles = _titles(browser_audit.report(seen), "wrong_now")
+    assert titles == ["The page /help throws an error"], "a page that was taken away is no fault"
+    assert seen.opened_again(["/orders"]) and seen.opened_again(["/gone"]) and not seen.opened_again(["/gone/{id}"])
+    assert seen.left_out("/account") == ("/account" in {browser_audit._path(u) for u in seen.left})
+
+
 def test_command_line(site, tmp_path):
     url, _ = site
     (tmp_path / "app.py").write_text(SOURCE)

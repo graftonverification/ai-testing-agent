@@ -1,8 +1,12 @@
 """Request and response shapes compared between the layers (roadmap stage 4, third step)."""
 
 import ast
+import time
+
+import pytest
 
 import app_audit
+import js_data_access
 import shapes
 
 
@@ -55,6 +59,76 @@ def test_a_fastapi_handler_declares_body_query_and_response():
     raw = shapes.handler_shape(funcs["raw"], "/raw", models)
     assert raw.body is None and raw.body_open and raw.query is None
     assert shapes.handler_shape(funcs["not_a_route"], "/", models) is None
+
+
+def test_parameters_say_in_many_ways_where_they_come_from():
+    source = (
+        "class Item(BaseModel):\n    name: str\n"
+        "class Page(BaseModel):\n    page: int\n    size: int = 20\n"
+        "class Channel(str, Enum):\n    web = 'web'\n"
+        "ItemId = NewType('ItemId', int)\n"
+        "Limit = Annotated[int, Query(le=100)]\n"
+        "Me = Annotated[User, Depends(current_user)]\n"
+        "@app.post('/items')\n"
+        "def save(item: Annotated[Item, Body()], me: Me, key: Annotated[str, Header()], channel: Channel, other: ItemId, limit: Limit = 10,\n"
+        "         lang: Literal['en', 'de'] = 'en', dry: Annotated[bool, Query()] = False, tasks: BackgroundTasks = None) -> Item: ...\n"
+        "@app.get('/items')\n"
+        "def find(page: Annotated[Page, Query()], me: Me) -> List[Item]: ...\n"
+        "@app.put('/items')\n"
+        "def nested(item: Item = Body(embed=True)) -> dict: ...\n"
+        "@app.delete('/items')\n"
+        "def unknown(item: Thing) -> Item: ...\n")
+    trees = [("a.py", ast.parse(source))]
+    known = shapes.pydantic_models(trees), shapes.type_aliases(trees), shapes.simple_types(trees)
+    funcs = {n.name: n for n in ast.walk(trees[0][1]) if isinstance(n, ast.FunctionDef)}
+    read = {name: shapes.handler_shape(func, "/items", *known) for name, func in funcs.items()}
+    assert (read["save"].body, read["save"].hidden, read["save"].response) == ({"name": True}, set(), ["name"])
+    assert read["save"].query == {"channel": True, "other": True, "limit": False, "lang": False, "dry": False}
+    assert (read["find"].query, read["find"].body, read["find"].response) == ({"page": True, "size": False}, None, ["name"])
+    assert read["nested"].hidden == {"body", "response"} and read["unknown"].hidden == {"body"}
+
+
+def _sent(call):
+    source = f"const save = (title, price) => {call};\n"
+    return shapes.call_shape(source, source.index("=> ") + 3, "/items", "post" if call.startswith("axios.post") else
+                             "get" if call.startswith("axios") else "")
+
+
+@pytest.mark.parametrize("call, body, query, hidden", [
+    ("fetch('/items', { method: 'POST', body: JSON.stringify({ title, ...(note && { note }) }) })", {"title": True}, None, {"body"}),
+    ("axios.post('/items', { title, price },)", {"title": True, "price": True}, None, set()),
+    ("axios.post('/items', { title }, { headers })", {"title": True}, None, set()),
+    ("axios.post('/items', data)", None, None, {"body"}),
+    ("axios.post('/items', null, { params: { page: 1 } })", None, {"page": True}, set()),
+    ("axios.get('/items', { params: { page, size: 20 } })", None, {"page": True, "size": True}, set()),
+    ("axios.get('/items', { params: { page, ...filters } })", None, {"page": True}, {"query"}),
+    ("axios.get('/items', { params })", None, None, {"query"}),
+    ("axios.get('/items', options)", None, None, {"query", "body"}),
+    ("axios.get('/items',)", None, None, set()),
+    ("fetch('/items?' + parameters)", None, None, {"query"}),
+    ("fetch('/items', { method: 'POST', body: form })", None, None, {"body"}),
+])
+def test_what_a_request_sends_and_what_nobody_can_see(call, body, query, hidden):
+    shape = _sent(call)
+    assert (shape.body, shape.query, shape.hidden) == (body, query, hidden)
+
+
+@pytest.mark.parametrize("above, declared, type_", [
+    # The argument of another function above goes by the same name.
+    ("(data: Login) => send(data);", "const add = (data: NewItem) =>", "NewItem"),
+    ("(data: Login) => send(data);", "const add = (id: number, data?: NewItem): Promise<Item> =>", "NewItem"),
+    ("(data: Login) => send(data);", "const add = (data: NewItem = {}) =>", "NewItem"),
+    ("(data: Login) => send(data);", "const data: NewItem = { title };", "NewItem"),
+    ("(data: Login) => send(data);", "function add(data: NewItem) { if (!data) { return; } check(data); return", "NewItem"),
+    ("(data: Login) => send(data);", "function add(data: NewItem) { if (data === null) { return; } check(data); return", "NewItem"),
+    *[("(data: Login) => send(data);", declared, "") for declared in (
+        "const add = (data: Omit<Item, 'id'>) =>", "const add = (data: Login & { title: string }) =>", "const add = (data: { title: string }) =>",
+        "const add = (data: NewItem[]) =>", "const add = (data: NewItem | null) =>", "const add = (data) =>", "const add = data =>", "const add = ({ data }) =>",
+        "const add = (id, data, more): Promise<Item> =>", "function add(id, data) { return", "const { data, error } = await read();", "const data = await read();")],
+])
+def test_the_type_of_what_is_sent_is_the_one_of_this_function(above, declared, type_):
+    source = f"export const login = {above}\nexport {declared} axios.post('/items', data);\n"
+    assert shapes.call_shape(source, source.index("axios.post"), "/items", "post").body_type == type_
 
 
 def test_frontend_bodies_are_read_from_literals_and_typescript_types():
@@ -182,3 +256,77 @@ def test_spec_and_backend_disagreements(tmp_path):
         "GET /items: the spec lists the query parameter `sort`, which the backend does not read",
         "POST /items: the spec lists `colour`, which the backend does not accept",
     ]
+
+
+def test_a_bracket_in_the_words_of_a_page_is_not_code():
+    source = "show(() => { return <p>No orders yet :(</p>; }, { price });\nshow(1);"
+    assert shapes._balanced(source, 4) == source.splitlines()[0][4:-1]
+
+
+@pytest.mark.parametrize("answer, fields", [
+    ("Page[Order]", ["items", "total"]), ("Order", ["price"]), ("List[Order]", ["price"]), ("Optional[Order]", ["price"]),
+    ("Union[Order, Page]", None), ("Order | dict", None)])
+def test_the_model_a_route_answers_with(answer, fields):
+    source = ("class Order(BaseModel):\n    price: int\n\n\nclass Page(BaseModel, Generic[T]):\n    items: List[T]\n    total: int\n\n\n"
+              f"@app.get('/orders')\ndef orders() -> {answer}:\n    return []\n")
+    tree = ast.parse(source)
+    shape = shapes.handler_shape(tree.body[-1], "/orders", shapes.pydantic_models([("app.py", tree)]))
+    assert shape.response == fields and ("response" in shape.hidden) == (fields is None)
+
+
+@pytest.mark.parametrize("address, missing", [("'/find?page=1'", True), ("'/find?page=1&' + more", False), ("`/find?page=1&${more}`", False)])
+def test_a_parameter_is_missing_only_if_the_whole_query_is_written_out(tmp_path, address, missing):
+    backend = BACKEND + "\n\n@app.get('/find')\ndef find(q: str, page: int = 1):\n    return []\n"
+    report = _report(tmp_path, f"export const find = (more) => fetch({address})\n", backend)
+    title = "GET /find: the frontend does not send the query parameter `q`, which the backend requires"
+    assert (title in _titles(report, "wrong_now")) == missing
+
+
+@pytest.mark.parametrize("words", [
+    "Choose a picture (image/*)", "Choose a file, */* is allowed", "Press ` to choose", "Don't need it?", "5' wide", "l'été n'est pas", "under /orders/*", "a ) b ] c }", "50 / 2",
+])
+def test_the_words_of_a_page_are_not_code(words):
+    page = (f"<p>{words}</p> <button onClick={{() => fetch(`/api/orders/${{id}}`, {{ method: 'DELETE' }})}}>Remove</button>\n"
+            "/* then *//* the other */ const add = (title) => fetch('/api/orders', { method: 'POST' }); // ask 'them'\n")
+    calls = app_audit.js_calls(shapes.script(page).code, "Orders.jsx")
+    assert [(c.method, c.path) for c in calls] == [("DELETE", "/api/orders/${id}"), ("POST", "/api/orders")]
+
+
+@pytest.mark.parametrize("quote", ["'", '"'])
+def test_a_quote_behind_a_value_is_part_of_the_words(quote):
+    """In a text inside another one the reader sees code, and a quote right behind a value would open a text there."""
+    page = (f"const list = (orders) => `<ul>${{orders.map((o) => `<li>${{o.customer}}{quote}s order</li>`).join('')}}</ul>`;\n"
+            "export const remove = (id) => fetch(`/api/orders/${id}`, { method: 'DELETE' });\n")
+    calls = app_audit.js_calls(shapes.script(page).code, "orders.js")
+    assert [(c.method, c.path) for c in calls] == [("DELETE", "/api/orders/${id}")]
+
+
+@pytest.mark.parametrize("line, texts", [
+    ("return'a'", ["a"]), ("case'a':", ["a"]), ("import a from'b';", ["b"]), ("x = {'a':1, \"b\":'c'}", ["a", "b", "c"]), ("sql`SELECT 1`; css `b`", ["SELECT 1", "b"]),
+    ("the users' list 'a'", ["a"]), ("a /* never closed f('b')", ["b"]), ("/**/f('a')", ["a"]), ("/*/ 'a' */ f('b')", ["b"]),
+])
+def test_where_a_text_begins(line, texts):
+    script = shapes.script(line)
+    assert [line[begin:end].strip("'\"`") for begin, end in script.texts] == texts
+
+
+@pytest.mark.parametrize("expression, whole, texts", [
+    ("'/orders/' + id + '/items'", "/orders/${id}/items", ["/orders/", "/items"]),
+    ("'/orders/' + 'open/' + id", "/orders/open/${id}", ["/orders/open/"]),
+    ("'/orders/' + order.id.toString()", "/orders/${id}", ["/orders/"]),
+    ("'/orders?page=' + page + '&size=' + size", "/orders?page=${page}&size=${size}", ["/orders?page=", "&size="]),
+    ("'/orders' + query + '&size=' + size", "/orders${query}", ["/orders"]),       # nobody knows what stands behind it
+    ("BASE + '/orders'", "", []),
+])
+def test_an_address_put_together_with_a_plus(expression, whole, texts):
+    assert shapes.address_of(expression) == (whole, texts)
+
+
+@pytest.mark.parametrize("text", ["(" * 60000 + "}" * 60000, "([{" * 30000 + ")" * 30000, "x /* y " * 30000, "a'" * 60000, "a ` b " * 60001, "\n" * 200000, "a" * 200000])
+def test_a_long_file_is_read_at_once(text):
+    begin = time.time()
+    code = shapes.script(text).code
+    app_audit.js_clients([("a.js", code)])
+    app_audit.js_calls(code, "a.js")
+    js_data_access.index_functions([("a.js", code)])
+    assert time.time() - begin < 20

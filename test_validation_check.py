@@ -115,6 +115,35 @@ def test_nothing_to_run_is_a_problem_not_a_clean_result(tmp_path):
     assert "Could not be completed" in validation.render_markdown(result)
 
 
+def test_names_are_read_whole_and_a_failure_is_not_lost_behind_a_pass(tmp_path):
+    (tmp_path / "test_names.py").write_text(textwrap.dedent("""
+        import pytest
+
+        @pytest.mark.parametrize("total", ["a b", "a c", "x - y"])
+        def test_total(total):
+            assert total != "a b", "wrong - very wrong"
+
+        @pytest.mark.skip(reason="later")
+        def test_later():
+            pass
+
+        @pytest.mark.xfail(reason="known - really")
+        def test_known():
+            assert False
+    """))
+    result = validation.validate_tests([str(tmp_path)])
+    short = [name.split("::")[-1] for name in result.failing]
+    assert short == ["test_total[a b]"] and len(result.skipped) == 2, "the expected failure shows nothing either"
+    assert sorted(name.split("::")[-1] for name in result.passed) == ["test_total[a c]", "test_total[x - y]"]
+
+
+def test_when_every_test_was_skipped_nothing_was_shown(tmp_path):
+    (tmp_path / "test_later.py").write_text("import pytest\n\npytestmark = pytest.mark.skip(reason='later')\n\n\n"
+                                            "def test_a():\n    pass\n\n\ndef test_b():\n    pass\n")
+    result = validation.validate_tests([str(tmp_path)])
+    assert result.problem == "every test was skipped" and len(result.skipped) == 2
+
+
 def test_command_line(api, tmp_path):
     out = tmp_path / "validation.md"
     proc = subprocess.run(

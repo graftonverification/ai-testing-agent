@@ -495,7 +495,7 @@ docker scan ai-testing-agent:latest
 ## 💬 Get Help
 
 **Issues with Docker setup?**
-- [Open a GitHub Issue](https://github.com/dannicolau7/ai-testing-agent/issues)
+- [Open a GitHub Issue](https://github.com/graftonverification/ai-testing-agent/issues)
 
 ---
 

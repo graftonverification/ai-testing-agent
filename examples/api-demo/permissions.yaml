@@ -1,0 +1,30 @@
+# Who may do what in the demonstration room booking API.
+# `user` is a patron: a person with an ordinary account. `own: true` means a patron reaches only
+# their own bookings. Staff reach every booking.
+roles: [anonymous, user, staff]
+rules:
+  - route: POST /api/accounts
+    allow: [anonymous, user, staff]
+  - route: POST /api/sign-in
+    allow: [anonymous, user, staff]
+  - route: GET /api/rooms
+    allow: [anonymous, user, staff]
+  - route: GET /api/rooms/{room_id}/calendar
+    allow: [anonymous, user, staff]
+  - route: GET /api/bookings
+    allow: [user, staff]
+  - route: POST /api/bookings
+    allow: [user, staff]
+  - route: GET /api/bookings/{booking_id}
+    allow: [user, staff]
+    own: true
+  - route: PATCH /api/bookings/{booking_id}
+    allow: [user, staff]
+    own: true
+  - route: DELETE /api/bookings/{booking_id}
+    allow: [user, staff]
+    own: true
+  - route: GET /api/staff/bookings
+    allow: [staff]
+  - route: POST /api/staff/rooms
+    allow: [staff]

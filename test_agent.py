@@ -5,7 +5,7 @@ import os
 import subprocess
 import sys
 import threading
-from http.server import HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
@@ -102,9 +102,148 @@ def test_no_answer_is_not_evidence_either_way(source):
     step = next(s for s in run.steps if s.name == "Test the findings")
     assert step.status == "failed" and "nothing answered" in step.detail
     assert next(s for s in run.steps if s.name == "Browse the application").status == "not run"
-    wrong = [i.title for i in run.report.items if i.group == "wrong_now"]
     assert not any("Confirmed" in i.detail for i in run.report.items)
-    assert len(wrong) == 0 or all("Confirmed" not in i.detail for i in run.report.items)
+
+
+def _clean(tmp_path):
+    """An application in which the source audit finds nothing wrong."""
+    folder = tmp_path / "clean"
+    folder.mkdir()
+    (folder / "app.py").write_text("@app.get('/about')\ndef about():\n    return {}\n")
+    return str(folder)
+
+
+def test_a_run_in_which_nothing_answered_is_not_a_pass(tmp_path):
+    from journeys import Journey
+
+    without = agent.run(agent.Config(path=_clean(tmp_path)))
+    assert without.ok and without.report.exit_code == 0, "nobody asked for the running system"
+    run = agent.run(agent.Config(path=str(tmp_path / "clean"), url="http://127.0.0.1:9",
+                                 journeys=[Journey("J1", "Sign up", [("open", "/")])]))
+    assert not run.ok and run.report.exit_code == 3
+    assert run.report.not_done == ["Test the findings: nothing answered at http://127.0.0.1:9 (ConnectionError)"]
+    # In a browser the journey would fail too. That would be no evidence about the journey.
+    assert next(s for s in run.steps if s.name == "Carry out journeys").status == "not run"
+    assert run.report.of("wrong_now") == []
+    text = agent.render_markdown(run)
+    assert text.splitlines()[4].startswith("**Not fully tested, so this is not a pass.**")
+    assert "- Test the findings: nothing answered at http://127.0.0.1:9" in text
+    record = json.loads(agent.to_json(run))
+    assert record["ok"] is False and record["not_done"] == run.report.not_done
+
+
+def test_a_test_run_that_broke_off_is_not_a_pass(source, server, monkeypatch):
+    monkeypatch.setattr(agent, "_run_pytest", lambda *a: ({}, "the test run did not finish in 600 seconds"))
+    table = permissions.load("roles: [user]\nrules:\n  - route: GET /notes/{note_id}\n    allow: [user]\n")
+    run = agent.run(agent.Config(path=str(source), url=server, browse=False, policy=table))
+    assert run.report.not_done == ["Test the findings: the test run did not finish in 600 seconds",
+                                   "Try the permissions table: the test run did not finish in 600 seconds"]
+    assert not run.ok and {c.verdict for c in run.confirmations} == {c.verdict for c in run.cells} == {"not run"}
+    parts = {p.name: p.ran for p in run.report.parts}
+    assert not parts["Findings tested on the running system"]
+
+
+@pytest.fixture
+def answers():
+    """answers(status) → the address of a server that gives every request the same answer."""
+    servers = []
+
+    def start(status):
+        class Handler(BaseHTTPRequestHandler):
+            def _any(self):
+                self.send_response(status)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            do_GET = do_POST = do_DELETE = _any  # noqa: N815
+
+            def log_message(self, *args):
+                pass
+
+        httpd = HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        servers.append(httpd)
+        return f"http://127.0.0.1:{httpd.server_port}"
+
+    yield start
+    for httpd in servers:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+OPEN_TO_ALL = "roles: [user]\nrules:\n  - {route: GET /about, allow: [anonymous, user]}\n"
+
+
+def test_an_application_that_goes_down_during_the_run_is_not_a_pass(tmp_path, answers, monkeypatch):
+    table = permissions.load(OPEN_TO_ALL)
+    monkeypatch.setattr(agent, "_reachable", lambda url: "")         # it answered this one, and then no more
+    behind_a_gateway = agent.run(agent.Config(path=_clean(tmp_path), url=answers(503), browse=False, policy=table))
+    gone = agent.run(agent.Config(path=str(tmp_path / "clean"), url="http://127.0.0.1:9", browse=False, policy=table))
+    for run in (behind_a_gateway, gone):
+        assert run.report.not_done == ["Try the permissions table: 1 of 2 tests got no answer from the application"]
+        assert run.report.exit_code == 3 and {c.verdict for c in run.cells} == {"not run"}
+        assert "no token for role user" in run.cells[1].evidence
+
+
+def test_a_table_of_which_no_cell_could_be_tested_is_not_a_pass(tmp_path, answers):
+    (tmp_path / "app.py").write_text("@app.get('/me')\ndef me(user=Depends(current_user)):\n    return {}\n")
+    table = permissions.load("roles: [user]\nrules:\n  - {route: GET /me, allow: [user]}\n")
+    run = agent.run(agent.Config(path=str(tmp_path), url=answers(500), browse=False, policy=table))
+    assert run.report.exit_code == 3 and len(run.report.not_done) == 1
+    assert run.report.not_done[0].startswith("Try the permissions table: none of the 2 cells could be tested: the server "
+                                             "failed with 500")
+
+
+def test_a_test_without_a_result_is_not_a_pass(source, server, monkeypatch):
+    real = agent._read_junit
+    monkeypatch.setattr(agent, "_read_junit", lambda file: dict(list(real(file).items())[1:]))
+    run = agent.run(_config(source, url=server, allow_writes=True))
+    assert run.report.not_done == ["Test the findings: the test run gave no result for 1 of 4 tests"]
+    assert "confirmed" in _verdicts(run).values(), "what was tested still counts"
+
+
+def test_what_was_given_and_not_used_is_said(tmp_path):
+    from journeys import Journey
+    from sign_in import Role
+
+    given = dict(sign_in=[Role("user", "POST", "/login", {"a": "b"})], spec="api.json", tests=["tests"],
+                 journeys=[Journey("J1", "Sign up", [("open", "/")])])
+    run = agent.run(agent.Config(path=_clean(tmp_path), **given))
+    said = [line.split(": ")[0] for line in run.report.not_done]
+    assert sorted(said) == ["Carry out journeys", "Find request bodies", "Sign in", "Tests against requirements"]
+    assert run.report.exit_code == 3 and run.report.of("wrong_now") == []
+    table = permissions.load(OPEN_TO_ALL)
+    assert agent.run(agent.Config(path=str(tmp_path / "clean"), policy=table)).ok, "a table is also used on the source"
+
+
+def test_existing_tests_can_be_checked_without_requirements(tmp_path):
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_total.py").write_text("def test_total():\n    assert 1 == 2\n\n\ndef test_other():\n    pass\n")
+    run = agent.run(agent.Config(path=_clean(tmp_path), tests=[str(tests)], validate=True))
+    steps = {s.name: s for s in run.steps}
+    assert steps["Check that each test can fail"].status == "done"
+    assert steps["Line existing tests up with requirements"].detail == "no requirements were given"
+    failed, = run.report.of("wrong_now")
+    assert failed.title.endswith("/test_total.py::test_total fails") and run.report.not_done == []
+    assert [name.split("::")[1] for name in run.tests_passed] == ["test_other"]
+
+
+def test_no_route_is_lost_from_the_table_by_its_name(tmp_path, answers):
+    routes = ["/a-b", "/a_b", '/files/<regex("[a-z]{4}"):uid>', "/it's/here"]
+    table = permissions.load(json.dumps({"roles": ["read only", "read-only"], "rules": [
+        {"route": f"GET {route}", "allow": []} for route in routes]}))
+    assert table.problems == [] and len(permissions.cell_tests(table)) == 12
+    text, cells, problem = agent.try_permissions(table, answers(200), False, tmp_path)
+    assert problem == "" and len(cells) == 12
+    assert [c.path for c in cells if c.role == "anonymous" and c.verdict == "broken"] == routes
+    assert cells[6].evidence.startswith("anonymous should be refused, got 200")
+
+
+def test_a_mistake_in_the_journeys_file_is_not_a_pass(tmp_path):
+    run = agent.run(agent.Config(path=_clean(tmp_path), journey_problems=["J2: unknown step `clik`"]))
+    assert run.report.not_done == ["Carry out journeys: J2: unknown step `clik`"] and run.report.exit_code == 3
+    assert next(s for s in run.steps if s.name == "Carry out journeys").detail == "the journeys file has no journey that could be used"
 
 
 def test_without_an_address_nothing_is_sent_anywhere(source):
@@ -238,6 +377,10 @@ def test_command_line(tmp_path):
     assert result.returncode in (0, 1), result.stderr
     assert "[done] Read the source" in result.stdout and "[not run] Test the findings" in result.stdout
     assert (out / "report.md").is_file() and (out / "run.json").is_file()
+
+    silent = subprocess.run([sys.executable, "cli.py", "agent", _clean(tmp_path), "--no-model", "--url",
+                             "http://127.0.0.1:9"], capture_output=True, text=True, cwd=str(HERE))
+    assert silent.returncode == 3 and "nothing answered at http://127.0.0.1:9" in silent.stdout
 
     refused = subprocess.run([sys.executable, "cli.py", "agent", str(DEMO), "--url", "https://staging.example.org"],
                              capture_output=True, text=True, cwd=str(HERE))

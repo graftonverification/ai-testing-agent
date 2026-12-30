@@ -125,8 +125,17 @@ def load(text: str) -> Tuple[List[Link], List[str]]:
         if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
             problems.append("an entry without an id was skipped")
             continue
-        routes = [r for r in (entry.get("routes") or []) if isinstance(r, str)]
-        checks = [c for c in (entry.get("checks") or []) if isinstance(c, str)]
+        lists = {}
+        for name in ("routes", "checks"):
+            given = entry.get(name) or []
+            right = isinstance(given, list) and all(isinstance(text, str) for text in given)
+            lists[name] = given if right else []
+            if not right:
+                problems.append(f"{entry['id']}: `{name}` must be a list of texts, such as [GET /api/orders]"
+                                if name == "routes" else f"{entry['id']}: `checks` must be a list of texts")
+        routes, checks = lists["routes"], lists["checks"]
+        if any(link.id == entry["id"] for link in links):
+            problems.append(f"{entry['id']} is listed twice")
         bad = [c for c in checks if c not in CHECKS and not c.startswith("unique:")]
         if bad:
             problems.append(f"{entry['id']}: unknown check(s) {', '.join(bad)} ignored")

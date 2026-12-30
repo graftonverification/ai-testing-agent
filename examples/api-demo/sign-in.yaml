@@ -1,0 +1,10 @@
+# How the two test accounts sign in. run_demo.py sets the two password variables.
+roles:
+  user:
+    request: POST /api/sign-in
+    json: {email: pat@example.com, password: {env: DEMO_PATRON_PASSWORD}}
+    token: access_token
+  staff:
+    request: POST /api/sign-in
+    json: {email: desk@example.com, password: {env: DEMO_STAFF_PASSWORD}}
+    token: access_token

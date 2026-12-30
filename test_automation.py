@@ -232,3 +232,10 @@ def test_command_line(tmp_path):
     refused = subprocess.run(cli[:4] + ["--url", "https://staging.example.org", "-o", str(tmp_path / "x")],
                              capture_output=True, text=True, cwd=str(HERE))
     assert refused.returncode == 2 and "--authorization" in refused.stdout
+
+
+def test_a_journeys_file_that_could_not_be_used_is_not_called_missing():
+    said = {None: "no journeys file was given (--journeys)", (): "the journeys file has no journey that could be used"}
+    for journeys, words in said.items():
+        suite = automation.generate(None, SPEC, "openapi.yaml", journeys=None if journeys is None else [])
+        assert [note for note in suite.not_written if note.startswith(f"Journey tests: {words}. ")], suite.not_written

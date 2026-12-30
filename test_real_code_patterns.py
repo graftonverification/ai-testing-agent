@@ -116,7 +116,7 @@ def _model(tmp_path):
 
 def test_router_prefixes_are_applied_through_every_include(tmp_path):
     model = _model(tmp_path)
-    assert model.files_skipped == [], "a file with newer syntax is still read"
+    assert model.files_skipped == {}, "a file with newer syntax is still read"
     assert sorted(f"{r.method} {r.path}" for r in model.routes) == [
         "DELETE /api/v2/notes/{id}", "GET /api/v2/notes/", "GET /api/v2/notes/{id}", "PATCH /api/v2/me",
         "POST /api/v2/admin/purge", "POST /api/v2/feedback", "POST /api/v2/login/access-token",
@@ -315,3 +315,16 @@ def test_keys_added_by_a_later_migration_are_read(tmp_path):
     assert {c.name: c.unique for c in tables["User"].columns}["email"]
     assert {c.name: c.foreign_key for c in tables["Article"].columns}["authorId"] == "User"
     assert [f.title for f in app_audit.audit(model).findings] == ["Table Orphan has no primary key"]
+
+
+def test_columns_changed_by_a_later_migration_are_read(tmp_path):
+    (tmp_path / "001.sql").write_text("CREATE TABLE orders (id INTEGER PRIMARY KEY, title TEXT, old TEXT, size INTEGER, late TEXT);\n")
+    (tmp_path / "002.sql").write_text(
+        "ALTER TABLE orders ADD COLUMN customer INTEGER REFERENCES customers(id), ADD note TEXT NOT NULL, DROP COLUMN old;\n"
+        "-- ALTER TABLE orders DROP COLUMN title;\n"
+        "ALTER TABLE ONLY public.orders RENAME COLUMN size TO amount;\nALTER TABLE orders RENAME TO orders;\n"
+        "ALTER TABLE orders ADD CONSTRAINT positive CHECK (amount > 0), DROP CONSTRAINT IF EXISTS late;\nALTER TABLE unknown ADD COLUMN x TEXT;\n"
+        "-- migrate:down\nALTER TABLE orders DROP COLUMN customer;\nDROP TABLE orders;\n")
+    (tmp_path / "app.py").write_text("@app.get('/orders')\ndef orders(db=Depends(get_db)):\n    return db.execute('SELECT id FROM orders')\n")
+    table = app_audit.build_model(str(tmp_path)).tables[0]
+    assert (table.name, [c.name for c in table.columns]) == ("orders", ["id", "title", "amount", "late", "customer", "note"])

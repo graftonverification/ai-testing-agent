@@ -127,10 +127,16 @@ def test_one_role_failing_does_not_stop_the_other(site, monkeypatch):
     cells = {(c.role, c.path): c.verdict for c in run.cells}
     assert cells[("user", "/me")] == "holds" and cells[("admin", "/me")] == "not run"
     assert any(line.startswith("Sign-in:") for line in run.needs_person)
+    assert not run.ok and any("role admin: the sign-in was turned down" in line for line in run.report.not_done)
 
     monkeypatch.delenv("ALICE_PASSWORD")
     run = agent.run(site)
     assert "environment variable ALICE_PASSWORD is not set" in next(s for s in run.steps if s.name == "Sign in").detail
+
+
+def test_a_second_user_signs_in_to_show_that_a_hidden_row_is_there():
+    owner = sign_in.SignedIn([sign_in.Credentials("other user", cookie="s=2")], [])
+    assert owner.environment() == {"ROLE_OTHER_USER_COOKIE": "s=2", "FINDINGS_OTHER_COOKIE": "s=2"}
 
 
 def test_secrets_may_not_be_written_in_the_file():
