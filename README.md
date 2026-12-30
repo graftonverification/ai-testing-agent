@@ -397,7 +397,8 @@ journeys:
 ```
 
 A person writes the journeys, or confirms drafted ones. They do exactly what their steps say,
-including saving and deleting, so run them against a test environment only.
+including saving and deleting, so run them against a test environment only. A journey with a
+check the tool does not know, for example a misspelt one, is left out and named in the report.
 
 **Drafting journeys from requirements.** Writing a journey for every requirement is the slow
 part, so a model can draft them:
