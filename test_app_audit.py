@@ -4,6 +4,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 import app_audit
 
 DEMO = Path(__file__).resolve().parent / "examples" / "audit-demo"
@@ -61,7 +63,7 @@ def test_planted_problems_are_found_and_sorted():
         "Table order_events has no primary key",
     ]
     assert _titles(report, "unclear") == [
-        "A frontend request whose address is built at run time",
+        "A frontend request that is put together at run time",
         "Nothing in the frontend calls POST /api/admin/reindex",
         "No route reads or writes table `customers`",
         "No route reads or writes table `addresses`",
@@ -146,6 +148,22 @@ def test_a_missing_layer_is_reported_as_not_examined_not_as_clean(tmp_path):
     assert model.calls == [] and [r.path for r in model.routes] == ["/x"]
 
 
+def test_a_plain_audit_is_not_a_pass_when_part_or_all_of_the_application_was_not_read(tmp_path):
+    def audit():
+        report = app_audit.audit(app_audit.build_model(str(tmp_path)))
+        return report.exit_code, report.model.unread()
+
+    (tmp_path / "main.go").write_text("package main\n")            # another language. An empty folder is the same
+    assert audit() == (3, [f"`{tmp_path.name}`: {app_audit.NOTHING_TO_READ}"])
+    (tmp_path / "app.py").write_text("@app.get('/about')\ndef about():\n    return {}\n")
+    large = "x" * app_audit.MAX_FILE_BYTES + "\n"
+    (tmp_path / "bundle.js").write_text("//" + large)              # built, or exported: not the application's own
+    (tmp_path / "dump.sql").write_text("--" + large)
+    assert audit() == (0, [])
+    (tmp_path / "models.py").write_text("#" + large)
+    assert audit() == (3, ["`models.py`: larger than 1 MB"])
+
+
 def test_command_line(tmp_path):
     out = tmp_path / "audit.md"
     proc = subprocess.run(
@@ -215,3 +233,61 @@ def test_one_guarded_route_means_the_others_are_gaps_not_a_design_choice(tmp_pat
 def test_a_single_open_route_does_not_raise_the_question(tmp_path):
     report = _fastapi_app(tmp_path, routes=("post('/feedback')", "get('/items')"))
     assert OPEN_TITLE not in _titles(report, "unclear")
+
+
+@pytest.mark.parametrize("main, first, second, handed_on", [
+    ("from .routers.orders import router as first\nfrom .routers.items import router as second", "first", "second", ""),
+    ("from .routers import orders as one, items as two", "one.router", "two.router", ""),
+    ("from app.routers import orders, items", "orders.router", "items.router", ""),
+    ("import app.routers.orders as one\nimport app.routers.items as two", "one.router", "two.router", ""),
+    ("from app.routers import first, second", "first", "second", "from .orders import router as first\nfrom .items import router as second\n"),
+])
+def test_a_router_keeps_its_prefix_under_any_name(tmp_path, main, first, second, handed_on):
+    files = {"app/routers/orders.py": "from fastapi import APIRouter\nrouter = APIRouter(prefix='/orders')\n@router.get('/{id}')\ndef one(id): ...\n",
+             "app/routers/items.py": "from fastapi import APIRouter\nrouter: APIRouter = APIRouter(prefix='/items')\n@router.get('/{id}')\ndef one(id): ...\n",
+             "app/routers/__init__.py": handed_on,
+             "app/main.py": f"from fastapi import FastAPI\n{main}\napp = FastAPI()\napp.include_router({first}, prefix='/api')\napp.include_router({second}, prefix='/shop')\n"}
+    for name, text in files.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(text)
+    model = app_audit.build_model(str(tmp_path))
+    assert sorted(r.path for r in model.routes) == ["/api/orders/{id}", "/shop/items/{id}"]
+    assert model.loose_addresses == {}, "a prefix that a route uses is not an address of its own"
+
+
+def test_a_comment_does_not_move_the_lines_below_it(tmp_path):
+    (tmp_path / "schema.sql").write_text("/* Orders.\n   Kept for ten years. */\nCREATE TABLE orders (\n  title TEXT -- the buyer's words\n);\nCREATE TABLE bills (title TEXT);\n")
+    assert [(t.name, t.line) for t in app_audit.build_model(str(tmp_path)).tables] == [("orders", 3), ("bills", 6)]
+
+
+@pytest.mark.parametrize("own, given, path", [
+    ("'/orders'", "'/api/orders'", "/api/orders/<int:order_id>"), ("'/orders'", None, "/orders/<int:order_id>"), (None, "'/api/orders'", "/api/orders/<int:order_id>")])
+def test_flask_takes_the_prefix_of_the_registration_in_place_of_the_blueprints_own(tmp_path, own, given, path):
+    (tmp_path / "orders.py").write_text("from flask import Blueprint\nbp = Blueprint('orders', __name__" + (f", url_prefix={own}" if own else "") + ")\n"
+                                        "@bp.route('/<int:order_id>')\ndef order(order_id): ...\n")
+    (tmp_path / "app.py").write_text("from flask import Flask\nfrom orders import bp\napp = Flask(__name__)\n"
+                                     "app.register_blueprint(bp" + (f", url_prefix={given}" if given else "") + ")\n")
+    assert [r.path for r in app_audit.build_model(str(tmp_path)).routes] == [path]
+
+
+def test_two_modules_with_one_name_are_two_routers(tmp_path):
+    files = {"app/shop/orders.py": "from fastapi import APIRouter\nrouter = APIRouter()\n@router.get('/open')\ndef open_orders(): ...\n",
+             "app/admin/orders.py": "from fastapi import APIRouter\nrouter = APIRouter()\n@router.get('/late')\ndef late_orders(): ...\n",
+             "app/main.py": "from fastapi import FastAPI\nfrom .admin.orders import router as admin\nfrom .shop.orders import router as shop\n"
+                            "app = FastAPI()\napp.include_router(shop, prefix='/shop')\napp.include_router(admin, prefix='/admin')\n"}
+    for name, text in files.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(text)
+    assert sorted(r.path for r in app_audit.build_model(str(tmp_path)).routes) == ["/admin/late", "/shop/open"]
+
+
+@pytest.mark.parametrize("text, tables", [
+    ("CREATE TABLE a (id INT);\n-- %s\nCREATE TABLE b (id INT);\n" % mark, 1) for mark in
+    ("Down", "==== DOWN ====", "Down Migration", "rollback:", "+goose Down", " + migrate down", "migrate:down", "Rollback\n-- takes it away again")
+] + [
+    ("CREATE TABLE a (id INT);\n-- %s\nCREATE TABLE b (id INT);\n" % note, 2) for note in
+    ("Down payments", "Rollback: DROP TABLE a;", "Rollback\n-- DROP TABLE a;", "changes: down", "rollback drop table a;", "\n/* DROP TABLE a; */")
+] + [("-- Down\n" + "-- " * 5000, 0), ("-- down" + " " * 50000 + "x\nCREATE TABLE a (id INT);\n", 1)])
+def test_a_migration_is_read_up_to_its_way_back(tmp_path, text, tables):
+    (tmp_path / "001.sql").write_text(text)
+    assert len(app_audit.build_model(str(tmp_path)).tables) == tables

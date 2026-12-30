@@ -1,14 +1,19 @@
 """Findings turned into tests that prove or clear them."""
 
 import os
+import re
 import subprocess
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
+import pytest
+
 import app_audit
 import finding_tests
+import live_checks
+import permissions
 import traceability
 
 HERE = Path(__file__).resolve().parent
@@ -134,6 +139,130 @@ def test_generated_tests_prove_real_faults_and_clear_a_false_alarm(tmp_path):
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+@pytest.fixture
+def ask(monkeypatch):
+    """ask(findings, answer) → what each generated test says about a server that answers as answer(path, token) does:
+    a status, or a status and where it redirects to."""
+    servers = []
+
+    def run(findings, answer, **env):
+        class Handler(BaseHTTPRequestHandler):
+            def _any(self):
+                said = answer(self.path, (self.headers.get("Authorization") or "").replace("Bearer ", ""))
+                status, location = said if isinstance(said, tuple) else (said, "")
+                self.send_response(status)
+                if location:
+                    self.send_header("Location", location)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            do_GET = do_POST = do_DELETE = _any  # noqa: N815
+
+            def log_message(self, *args):
+                pass
+
+        httpd = HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        servers.append(httpd)
+        for name in [n for n in os.environ if n.startswith("FINDINGS_")]:
+            monkeypatch.delenv(name)
+        env = {"BASE_URL": f"http://127.0.0.1:{httpd.server_port}", "ALLOW_WRITES": "1", **env}
+        for name, value in env.items():
+            monkeypatch.setenv(f"FINDINGS_{name}", value)
+        space = {"__name__": "generated"}
+        exec(compile(finding_tests.generate(findings)[0], "generated", "exec"), space)
+        out = []
+        for name in finding_tests.names_of_tests(findings).values():
+            try:
+                space[name]()
+                out.append(("passed", ""))
+            except pytest.skip.Exception as exc:
+                out.append(("skipped", str(exc)))
+            except AssertionError as exc:
+                out.append(("failed", str(exc)))
+        return out
+
+    yield run
+    for httpd in servers:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def _finding(check, method, path, title=""):
+    return app_audit.Finding("likely", title or f"{method} {path}", "", "app.py:1", check, method, path)
+
+
+@pytest.mark.parametrize("answer, outcome, said", [
+    (lambda path, token: 200 if path == "/reports" else 404, "passed", ""),
+    (lambda path, token: 401 if path == "/reports" else 404, "passed", ""),           # it is there, and asks for a sign-in
+    (lambda path, token: (302, "/reports/today") if path == "/reports" else 404, "passed", ""),
+    (lambda path, token: 404, "failed", "is not there: the server answered 404"),
+    (lambda path, token: 410, "failed", "is not there: the server answered 410"),
+    # Servers that answer every address alike: a dead application, a start page, a sign-in in front of everything.
+    (lambda path, token: 503, "skipped", "failed with 503, which does not show that the route exists"),
+    (lambda path, token: 200, "skipped", "200 for an address that cannot exist"),
+    (lambda path, token: 401, "skipped", "401 for an address that cannot exist"),
+    (lambda path, token: (302, "/login"), "skipped", "302 to /login for an address that cannot exist"),
+])
+def test_a_route_is_there_only_if_the_server_can_tell_it_from_one_that_is_not(ask, answer, outcome, said):
+    (got, message), = ask([_finding("exists", "GET", "/reports")], answer)
+    assert got == outcome and said in message
+
+
+@pytest.mark.parametrize("user, owner, outcome, said", [
+    (200, None, "failed", "gave one user another user's row: 200"),
+    (403, None, "passed", ""),
+    (404, 200, "passed", ""),                                                         # hidden from everyone but its owner
+    (404, None, "skipped", live_checks.ABSENT + ", or it is hidden. Set FINDINGS_OTHER_TOKEN"),
+    (404, 404, "skipped", live_checks.ABSENT + ". The id in FINDINGS_OTHER_ID may be wrong"),
+    (404, 401, "skipped", live_checks.ABSENT),
+    (401, 200, "skipped", "the sign-in was not accepted (401)"),
+    (500, 200, "skipped", "the server failed with 500"),
+])
+def test_a_row_that_is_not_found_is_not_proof_that_it_is_protected(ask, user, owner, outcome, said):
+    env = {"USER_TOKEN": "alice", "OTHER_ID": "42", **({"OTHER_TOKEN": "bob"} if owner else {})}
+    asked = []
+
+    def answer(path, token):
+        asked.append((path, token))
+        return {"alice": user, "bob": owner}[token]
+
+    (got, message), = ask([_finding("owner_only", "GET", "/notes/{note_id}")], answer, **env)
+    assert got == outcome and said in message
+    assert set(asked) <= {("/notes/42", "alice"), ("/notes/42", "bob")}
+
+
+def test_every_finding_has_its_own_test_and_no_name_breaks_the_file(ask):
+    paths = ["/a-b", "/a_b", '/files/<regex("[a-z]{4}"):uid>', "/it's/{id}"]
+    findings = [_finding("refuses_anonymous", "DELETE", path, f'DELETE {path} "x"\nraise SystemExit \\') for path in paths]
+    names = finding_tests.names_of_tests(findings + findings)
+    assert len(names) == len(set(names.values())) == 4
+    assert finding_tests.generate(findings)[1] == 4
+    said = ask(findings, lambda path, token: 401 if path == "/a-b" else 204)
+    assert [outcome for outcome, _ in said] == ["passed", "failed", "failed", "failed"]
+    assert said[2][1].startswith('DELETE /files/<regex("[a-z]{4}"):uid> let a caller through')
+
+
+def test_names_that_differ_only_in_punctuation_stay_apart():
+    paths = ["/a_b", "/a-b/3", "/a_b/3", "/a-b", "/a.b", "/a-b/2"]
+    names = finding_tests.names_of_tests([_finding("exists", "GET", path) for path in paths])
+    assert len(set(names.values())) == len(paths)
+    rules = "".join(f"  - {{route: GET {path}, allow: [read only]}}\n" for path in paths)
+    cells = permissions.cell_tests(permissions.load(f"roles: [read only, read-only]\nrules:\n{rules}"))
+    roles = ("anonymous", "read only", "read-only")
+    assert sorted((role, path) for role, _, path, _ in cells.values()) == sorted((r, p) for r in roles for p in paths)
+
+
+def test_the_agent_knows_the_words_the_tests_use(ask):
+    assert f'r"{live_checks.SIGN_IN}"' in live_checks.HELPERS and f'r"{live_checks.PARAMETER}"' in live_checks.HELPERS
+    delete = [_finding("refuses_anonymous", "DELETE", "/notes/{id}")]
+    assert live_checks.ABSENT in ask(delete, lambda path, token: 404)[0][1]
+    for status, down in ((502, True), (503, True), (504, True), (500, False), (404, False)):
+        said = ask(delete, lambda path, token: status)[0][1]
+        assert bool(re.search(live_checks.DOWN, said)) is down, said
+    assert re.search(live_checks.DOWN, ask(delete, lambda path, token: 401, BASE_URL="http://127.0.0.1:9")[0][1])
 
 
 def test_command_line(tmp_path):

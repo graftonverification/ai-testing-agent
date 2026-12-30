@@ -32,10 +32,11 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
-from urllib.parse import urldefrag, urljoin, urlparse
+from typing import Dict, List, Optional, Sequence, Set, Tuple
+from urllib.parse import parse_qsl, urldefrag, urljoin, urlparse
 
 import app_audit
+import live_checks
 
 DESTRUCTIVE = re.compile(
     r"delete|remove|destroy|drop|erase|purge|cancel|pay|buy|purchase|order|checkout|send|submit|"
@@ -43,6 +44,8 @@ DESTRUCTIVE = re.compile(
     re.IGNORECASE,
 )
 _STATIC = re.compile(r"\.(js|mjs|css|png|jpe?g|gif|svg|ico|woff2?|ttf|map|webp|avif|json)$", re.IGNORECASE)
+_LEADS = " → "
+_ID = re.compile(r"(?<=/)(\d+|[0-9a-f]{24,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f-]{22,})(?![\w.-])", re.IGNORECASE)
 
 
 class BrowserUnavailable(RuntimeError):
@@ -65,6 +68,36 @@ class PageSeen:
     console_errors: List[str] = field(default_factory=list)
     buttons_clicked: List[str] = field(default_factory=list)
     buttons_skipped: List[str] = field(default_factory=list)
+    landed: str = ""     # the address the browser showed in the end; another one after a redirect
+
+    @property
+    def loaded(self) -> bool:
+        return 0 < self.status < 400
+
+    @property
+    def name(self) -> str:
+        """Which page this was, to know it again in a later run: "/account", or "/account → /login"."""
+        asked = page_name(self.url)
+        if not self.loaded:
+            return asked + _LEADS + "?"            # where it leads when it works is not known
+        shown = page_name(self.landed or self.url)
+        return asked if asked.split("?")[0] == shown.split("?")[0] else asked + _LEADS + shown
+
+
+def _path(url: str) -> str:
+    parsed = urlparse(url)
+    return parsed.path or "/"
+
+
+def without_ids(text: str) -> str:
+    """/orders/1234 → /orders/{id}: test data gets new numbers, and the page stays the same."""
+    return _ID.sub("{id}", text)
+
+
+def page_name(url: str) -> str:
+    """A page by its path and the names of its query parameters. Their values may be secret, or new every time."""
+    names = sorted({name for name, _ in parse_qsl(urlparse(url).query, keep_blank_values=True)})
+    return without_ids(_path(url)) + ("?" + "&".join(names) if names else "")
 
 
 @dataclass
@@ -73,13 +106,48 @@ class Observation:
     pages: List[PageSeen] = field(default_factory=list)
     api: List[ApiSeen] = field(default_factory=list)
     broken_links: List[Tuple[str, str, int]] = field(default_factory=list)   # (from page, link, status)
-    not_visited: int = 0          # links left over when the page limit was reached
+    left: List[str] = field(default_factory=list)    # addresses left over when the page limit was reached
+    gone: List[str] = field(default_factory=list)    # pages of an earlier run that are not there any more
     clicked: bool = False
+    signed_in: bool = False       # sign-in headers were given; whether the site accepted them is not known
 
+    @property
+    def not_visited(self) -> int:
+        return len(self.left)
 
-def _path(url: str) -> str:
-    parsed = urlparse(url)
-    return parsed.path or "/"
+    def left_out(self, path: str) -> bool:
+        """Whether a link to this path was found and not followed, because of the page limit."""
+        return without_ids(path) in {without_ids(_path(url)) for url in self.left}
+
+    def names_at(self, path: str) -> List[str]:
+        """The pages that were opened at this path."""
+        return sorted({p.name for p in self.pages if _path(p.url) == path})
+
+    def refused_on(self, path: str) -> List[str]:
+        """What the pages at this path asked for and were refused."""
+        return sorted({f"{c.method} {without_ids(c.path)}" for c in self.api
+                       if c.status in (401, 403) and without_ids(c.page) == without_ids(path)})
+
+    def opened_again(self, names: Sequence[str], refused_before: Sequence[str] = (), signed_in_before: bool = False) -> bool:
+        """Whether each of these pages of an earlier run was opened now, and shown to the same kind of visitor.
+
+        A page that sends the visitor somewhere else than before, such as to the sign-in page, or that is
+        refused what it was given before, does not show what was wrong with it."""
+        if signed_in_before and not self.signed_in:
+            return False
+        shown: Set[str] = set()
+        for page in self.pages:
+            if not page.loaded:
+                continue
+            asked = page_name(page.url)
+            if set(self.refused_on(_path(page.url))) <= set(refused_before):
+                shown.add(page.name)
+            # A page that did not load before only has to load. Being sent to another page is part of that
+            # for a visitor who is not signed in, and on the start page.
+            if page.name == asked or not self.signed_in or (
+                    _path(page.url) == _path(self.start) and not re.search(live_checks.SIGN_IN, page.landed, re.IGNORECASE)):
+                shown.add(asked + _LEADS + "?")
+        return bool(names) and all(name in shown or re.split("[? ]", name)[0] in self.gone for name in names)
 
 
 def signed_in_context(browser, base_url: str, headers: Optional[Dict[str, str]] = None):
@@ -150,8 +218,11 @@ def site_headers(headers: Optional[Dict[str, str]] = None) -> Dict[str, str]:
 
 
 def browse(start: str, max_pages: int = 25, click: bool = False, headers: Optional[Dict[str, str]] = None,
-           timeout_ms: int = 15000) -> Observation:
-    """Open `start`, follow same-site links up to max_pages, and record what each page does."""
+           timeout_ms: int = 15000, again: Sequence[str] = ()) -> Observation:
+    """Open `start`, follow same-site links up to max_pages, and record what each page does.
+
+    `again` are paths of pages on which an earlier run saw a fault. They are opened as well, and do not
+    count towards max_pages: perhaps nothing leads to them now."""
     try:
         from playwright.sync_api import Error as PlaywrightError
         from playwright.sync_api import sync_playwright
@@ -160,9 +231,11 @@ def browse(start: str, max_pages: int = 25, click: bool = False, headers: Option
             "The browser check needs Playwright: pip install playwright && playwright install chromium") from exc
 
     origin = "{0.scheme}://{0.netloc}".format(urlparse(start))
-    seen = Observation(start=start, clicked=click)
-    queue: List[Tuple[str, str]] = [(start, "")]
+    seen = Observation(start=start, clicked=click, signed_in=bool(headers))
+    remembered = [origin + path for path in dict.fromkeys(again) if path != _path(start)]
+    queue: List[Tuple[str, str]] = [(start, "")] + [(url, "") for url in remembered]
     visited: set = set()
+    room = max_pages + len(remembered)
 
     with sync_playwright() as p:
         try:
@@ -173,7 +246,7 @@ def browse(start: str, max_pages: int = 25, click: bool = False, headers: Option
                 f"to an installed Chromium. ({str(exc).splitlines()[0][:120]})") from exc
         context = signed_in_context(browser, start, headers)
         try:
-            while queue and len(seen.pages) < max_pages:
+            while queue and len(seen.pages) < room:
                 url, came_from = queue.pop(0)
                 url = urldefrag(url)[0]
                 if url in visited:
@@ -182,15 +255,16 @@ def browse(start: str, max_pages: int = 25, click: bool = False, headers: Option
                 page = context.new_page()
                 record = PageSeen(url=url)
                 current = {"url": url}
+                calls: List[ApiSeen] = []
 
-                def on_response(response, record=record, current=current):
+                def on_response(response, current=current, calls=calls):
                     request = response.request
                     if request.resource_type in ("fetch", "xhr") and response.url.startswith(origin):
-                        seen.api.append(ApiSeen(request.method, _path(response.url), response.status, _path(current["url"])))
+                        calls.append(ApiSeen(request.method, _path(response.url), response.status, _path(current["url"])))
 
-                def on_failed(request, current=current):
+                def on_failed(request, current=current, calls=calls):
                     if request.resource_type in ("fetch", "xhr") and request.url.startswith(origin):
-                        seen.api.append(ApiSeen(request.method, _path(request.url), 0, _path(current["url"])))
+                        calls.append(ApiSeen(request.method, _path(request.url), 0, _path(current["url"])))
 
                 page.on("response", on_response)
                 page.on("requestfailed", on_failed)
@@ -202,9 +276,19 @@ def browse(start: str, max_pages: int = 25, click: bool = False, headers: Option
                     record.status = response.status if response else 0
                 except PlaywrightError as exc:
                     record.errors.append("the page did not finish loading: " + str(exc).splitlines()[0][:150])
+                record.landed = page.url
+                if url in remembered and record.status in (401, 403, 404, 410):
+                    # Not a fault: the page is not there any more, or not for this visitor. With an id in its
+                    # address the page may be there, and only the row gone.
+                    if record.status in (404, 410) and without_ids(_path(url)) == _path(url):
+                        seen.gone.append(_path(url))
+                    room -= 1
+                    page.close()
+                    continue
                 if record.status >= 400 and came_from:
                     # A link that leads nowhere is a fault of the page that links to it.
                     seen.broken_links.append((_path(came_from), _path(url), record.status))
+                    seen.api += calls
                     page.close()
                     continue
                 seen.pages.append(record)
@@ -220,8 +304,9 @@ def browse(start: str, max_pages: int = 25, click: bool = False, headers: Option
                         queue.append((target, url))
                 if click:
                     _click_buttons(page, record, PlaywrightError)
+                seen.api += calls
                 page.close()
-            seen.not_visited = len({u for u, _ in queue if u not in visited})
+            seen.left = sorted({u for u, _ in queue if u not in visited})
         finally:
             context.close()
             browser.close()
@@ -278,7 +363,8 @@ class BrowserReport:
 
 def report(seen: Observation, model: Optional[app_audit.AppModel] = None) -> BrowserReport:
     out = BrowserReport(seen=seen)
-    add = lambda group, title, detail, where: out.findings.append(app_audit.Finding(group, title, detail, where))  # noqa: E731
+    add = lambda group, title, detail, where, path="": out.findings.append(  # noqa: E731
+        app_audit.Finding(group, title, detail, where, path=path))
 
     for page in seen.pages:
         where = _path(page.url)
@@ -295,7 +381,7 @@ def report(seen: Observation, model: Optional[app_audit.AppModel] = None) -> Bro
 
     for source, link, status in dict.fromkeys(seen.broken_links):
         add("wrong_now", f"A link on {source} leads to {link}, which answers {status}",
-            "A user who follows it reaches an error page.", source)
+            "A user who follows it reaches an error page.", source, link)
 
     reported = set()
     # Requests a page sends together are answered in no fixed order; the report's order must not depend on it.
