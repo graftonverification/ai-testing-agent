@@ -63,6 +63,7 @@ What keeps a draft honest:
 | The model invents a page, button or route | It answers with a number from a list. Anything else is thrown away and recorded under `discarded` |
 | The model invents the expected result | It writes no text. Typed values come from fixed rules (the field's type, the requirement's id and the field's own label), and `see` and `backend_must_show` look for the typed value |
 | A wrong draft is run | Entries with `confirmed: false` are left out by `journey`, `agent` and `automate`, each time with a message. So is an entry with a misspelt key such as `Confirmed:` |
+| A check is misspelt and so never made | An entry with a name the tool does not know, such as `page_must_show`, is left out with a message. It is not run without that check |
 | A step acts on a look-alike | A step acts on the field or button called exactly that. Part of a name is accepted only when one element matches; otherwise the journey stops and says so |
 | A journey is sent somewhere else | `open` and `backend_must_show` refuse an address that is not on the site the journeys run against, so sign-in headers and typed values stay there |
 | A confirmed file is overwritten | `draft-journeys` refuses to replace an existing file without `--force` |

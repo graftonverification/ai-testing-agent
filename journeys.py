@@ -47,6 +47,10 @@ import browser_audit
 
 STEP_KINDS = ("open", "fill", "click", "see", "not_see")
 
+# What an entry in a journeys file may hold. `notes` and `discarded` are for a person to read.
+ENTRY_KEYS = ("id", "name", "confirmed", "steps", "page_must_call", "backend_must_show", "notes", "discarded")
+BACKEND_KEYS = ("get", "contains", "not_contains")
+
 
 @dataclass
 class Journey:
@@ -95,6 +99,12 @@ def load(text: str) -> Tuple[List[Journey], List[str]]:
         if not isinstance(entry, dict) or not isinstance(entry.get("steps"), list) or not entry["steps"]:
             problems.append(f"{label}: needs a list of steps")
             continue
+        unknown = [str(k) for k in entry if k not in ENTRY_KEYS]
+        if unknown:
+            # Perhaps a misspelt check. Running without it would say "passed" for something nobody checked.
+            problems.append(f"{label}: has `{unknown[0][:40]}`, which a journey does not know, so it was left out. A check is "
+                            "a `see` or `not_see` step, `page_must_call` or `backend_must_show`; remarks go into `notes`.")
+            continue
         steps: List[Tuple[str, object]] = []
         bad = ""
         for step in entry["steps"]:
@@ -122,8 +132,9 @@ def load(text: str) -> Tuple[List[Journey], List[str]]:
         backend = entry.get("backend_must_show")
         if not bad and backend is not None and not (
                 isinstance(backend, dict) and isinstance(backend.get("get"), str)
-                and ("contains" in backend or "not_contains" in backend)):
-            bad = "`backend_must_show` needs `get` and `contains` or `not_contains`"
+                and ("contains" in backend or "not_contains" in backend)
+                and all(key in BACKEND_KEYS for key in backend)):
+            bad = "`backend_must_show` needs `get` and `contains` or `not_contains`, and nothing else"
         if bad:
             problems.append(f"{label}: {bad}")
             continue
