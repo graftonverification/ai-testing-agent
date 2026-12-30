@@ -62,6 +62,23 @@ def test_the_file_is_read_and_mistakes_in_it_are_named():
     assert journeys.load("nothing: 1")[1] == ["the file needs a `journeys` list"]
 
 
+@pytest.mark.parametrize("line", [
+    "page_must_show: Milk and bread",                  # a check that does not exist
+    "page_must_cal: POST /api/notes",                  # misspelt
+    "Backend_must_show: {get: /api/notes, contains: Milk}",
+    "see: Milk and bread",                             # a step in the wrong place
+    "true: Milk",                                      # not even a text
+    "backend_must_show: {get: /api/notes, contains: Milk, contain: bread}",
+])
+def test_a_check_that_is_not_known_is_never_skipped_quietly(line):
+    # Running the journey without it would say "passed" for something nobody checked.
+    loaded, problems = journeys.load(f"journeys:\n  - id: A\n    steps: [{{open: /notes}}]\n    {line}\n"
+                                     "  - {id: B, notes: [read by a person], steps: [{open: /notes}]}\n")
+    assert [j.id for j in loaded] == ["B"]
+    assert len(problems) == 1 and problems[0].startswith("A: ")
+    assert line.split(":")[0].lower() in problems[0].lower()
+
+
 def test_a_working_journey_passes_all_three_checks(site):
     url, demo = site
     loaded, _ = journeys.load((DEMO / "journeys.yaml").read_text())
