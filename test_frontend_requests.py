@@ -332,3 +332,15 @@ def test_the_options_of_a_request_are_not_shown(model):
                    "axios({ ...options, headers: { Authorization: 'Bearer sk_live_51HxExampleKey' } });\n"})
     text = app_audit.render_markdown(app_audit.audit(built))
     assert "sk_live" not in text and "`BASE + path`" in text and "`axios({...})`" in text
+
+
+@pytest.mark.parametrize("request_, file, expected", [
+    ("fetch('/config.json')", "web/public/config.json", []),
+    ("fetch('/data/shops.json?v=2')", "public/data/shops.json", []),
+    ("fetch('/static/shops.json')", "static/shops.json", []),
+    ("fetch('/config.json', { method: 'POST' })", "web/public/config.json", [no_route("POST /config.json")]),
+    ("fetch('/config.json')", "web/src/config.json", [no_route("GET /config.json")]),
+    ("fetch('/other.json')", "web/public/config.json", [no_route("GET /other.json")]),
+    ("fetch('/config.json')", "node_modules/x/public/config.json", [no_route("GET /config.json")])])
+def test_a_file_that_is_handed_out_as_it_is_needs_no_route(model, request_, file, expected):
+    assert said(model({"web/a.ts": request_ + ";\n", file: "{}"})) == expected

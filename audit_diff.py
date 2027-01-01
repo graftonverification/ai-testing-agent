@@ -35,7 +35,10 @@ from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 import app_audit
 import data_access
 
-FORMAT = 2       # 1 did not say what the audit could not read
+FORMAT = 3
+# An audit by this version sees other things than one by an earlier version did. Compared with that one, a repair of the
+# audit would look like a change of the application.
+EARLIER = {1: "did not write down what it could not read", 2: "did not read everything that this one reads"}
 _GROUP_NAMES = {"wrong_now": "Wrong now", "likely": "Likely to go wrong", "unclear": "Unclear"}
 _ORDER = {"wrong_now": 0, "likely": 1, "unclear": 2}
 _FIELDS = ("group", "title", "detail", "where", "check", "method", "path", "asked_by", "relies_on")
@@ -405,9 +408,9 @@ def load(text: str) -> Baseline:
         data = json.loads(text)
     except ValueError as exc:
         raise BaselineError("the baseline is not valid JSON") from exc
-    if isinstance(data, dict) and data.get("format") == 1:
-        raise BaselineError("the baseline is from an earlier version, which did not write down what it could not "
-                            "read. Save it again with `audit --save`")
+    made_by = data.get("format") if isinstance(data, dict) else None
+    if isinstance(made_by, int) and made_by in EARLIER:
+        raise BaselineError(f"the baseline is from an earlier version, which {EARLIER[made_by]}. Save it again with `audit --save`")
     if not isinstance(data, dict) or data.get("format") != FORMAT or not isinstance(data.get("findings"), list):
         raise BaselineError("the baseline was not written by `audit --save`, or by a different version")
     findings = []

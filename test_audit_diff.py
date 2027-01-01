@@ -91,14 +91,15 @@ def test_the_same_finding_twice_counts_twice():
 def test_a_bad_baseline_is_refused():
     whole = json.loads(audit_diff.to_json(app_audit.AuditReport(app_audit.AppModel(""))))
     assert audit_diff.load(json.dumps(whole)).findings == []
-    for text in ("not json", "{}", json.dumps({**whole, "format": 99}),
+    for text in ("not json", "{}", json.dumps({**whole, "format": 99}), json.dumps({**whole, "format": []}),
                  json.dumps({**whole, "findings": [{"title": "x"}]}), json.dumps({**whole, "skipped": None}),
                  json.dumps({**whole, "layers": {"backend routes": "many"}}), json.dumps({**whole, "asked": ["what"]}),
                  json.dumps({k: v for k, v in whole.items() if k != "read"})):
         with pytest.raises(audit_diff.BaselineError):
             audit_diff.load(text)
-    with pytest.raises(audit_diff.BaselineError, match="did not write down what it could not read. Save it again"):
-        audit_diff.load(json.dumps({"format": 1, "findings": []}))
+    for earlier, reason in ((1, "did not write down what it could not read"), (2, "did not read everything that this one reads")):
+        with pytest.raises(audit_diff.BaselineError, match=f"{reason}. Save it again"):
+            audit_diff.load(json.dumps({**whole, "format": earlier}))
 
 
 def _broken(app):
@@ -478,7 +479,7 @@ def test_command_line(tmp_path):
                               capture_output=True, text=True, cwd=str(HERE))
 
     saved = run("--save", str(base))
-    assert saved.returncode == 1 and json.loads(base.read_text())["format"] == 2, "the full audit still reports its faults"
+    assert saved.returncode == 1 and json.loads(base.read_text())["format"] == audit_diff.FORMAT, "the full audit still reports its faults"
     same = run("--baseline", str(base))
     assert same.returncode == 0 and "No change in the audit" in same.stdout, "known faults do not fail a change"
     (app / "frontend" / "src" / "api.js").write_text(

@@ -309,18 +309,44 @@ def index_functions(trees: Iterable[Tuple[str, ast.AST]]) -> FunctionIndex:
     return index
 
 
+_ONE_ROW = {"first", "one", "one_or_none", "scalar", "scalar_one", "scalar_one_or_none", "first_or_404", "one_or_404"}
+
+
+def _row_of(call: ast.Call, assigned: Dict[str, List[ast.AST]]) -> str:
+    """The model class of the one row that a query gives: session.exec(select(Item).where(...)).first() → Item."""
+    node: ast.AST = call
+    seen = set()
+    while True:
+        if isinstance(node, ast.Call):
+            name = _last(node.func)
+            if name in ("select", "query") and node.args:
+                model = _last(node.args[0])
+                return model if len(node.args) == 1 and model[:1].isupper() else ""
+            runs = name in ("exec", "execute", "scalars", "scalar") and node.args
+            node = node.args[0] if runs else node.func
+        elif isinstance(node, (ast.Attribute, ast.Await)):
+            node = node.value
+        elif isinstance(node, ast.Name) and node.id not in seen and len(assigned.get(node.id, [])) == 1:
+            seen.add(node.id)                                    # statement = select(Item).where(...)
+            node = assigned[node.id][0]
+        else:
+            return ""
+
+
 def _model_variables(func: ast.AST) -> Dict[str, str]:
     """Variables in a function that hold a model instance: item = Item(...), item = session.get(Item, id)."""
     found: Dict[str, str] = {}
+    assigned: Dict[str, List[ast.AST]] = {}
     args = getattr(func, "args", None)
     for arg in (args.posonlyargs + args.args + args.kwonlyargs) if args else []:
         name = _last(arg.annotation) if arg.annotation is not None else ""
         if name[:1].isupper():
             found[arg.arg] = name                                # item: Item, current_user: CurrentUser
-    for node in _walk_own(func):
-        if not (isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)):
-            continue
-        value = node.value
+    given = [n for n in _walk_own(func) if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)]
+    for node in given:
+        assigned.setdefault(node.targets[0].id, []).append(node.value)
+    for node in given:
+        value = node.value.value if isinstance(node.value, ast.Await) else node.value
         if not isinstance(value, ast.Call):
             continue
         cls = ""
@@ -332,7 +358,9 @@ def _model_variables(func: ast.AST) -> Dict[str, str]:
                 cls = owner                                      # Item.model_validate(...)
             elif value.func.attr in ("get", "get_or_404", "merge") and value.args:
                 first = _last(value.args[0])
-                cls = first if first[:1].isupper() else ""       # session.get(Item, id)
+                cls = first if first[:1].isupper() else _queried(value)      # session.get(Item, id), Item.query.get(id)
+            elif value.func.attr in _ONE_ROW:
+                cls = _queried(value) or _row_of(value, assigned)
         if cls:
             found[node.targets[0].id] = cls
     return found

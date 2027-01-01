@@ -30,13 +30,13 @@ audit tool that overstates what it checked is worse than no tool.
 | --- | --- |
 | Requirements as input (text, Markdown, PDF, Word) | Works; they are passed to a model as a prompt |
 | OpenAPI and Swagger specs | Works |
-| Backend routes from source (FastAPI, Flask, Express) | Reads decorators and route definitions only |
+| Backend routes from source (FastAPI, Flask, Express, Next.js) | Reads decorators, route definitions and route files |
 | Do the layers agree (frontend, backend, API spec, database) | First version: `python cli.py audit` |
 | Chains across endpoints (create → read → update → delete, login → profile) | Works |
 | Running generated tests | Works as of this change; it used to be simulated |
 | Link from a requirement to its tests | Works: `python cli.py trace` (not yet to the code) |
 | Proof that a test can fail | Works for tests that call the system through `requests`: `python cli.py validate` |
-| Database | Reads SQL and SQLAlchemy tables; checks keys only. Migrations not read |
+| Database | Reads SQL, SQLAlchemy and Prisma tables; checks keys only. Migrations not read |
 | Permissions (who may do what) | A table of roles against routes, compared with the code; one generated test per cell |
 | Frontend | Reads `fetch` and `axios` calls from source; `browse` opens the running app in a browser |
 | Re-checking on change | First version: `audit --baseline` (findings only) |
@@ -122,32 +122,28 @@ nearly everything), so the model is asked one multiple-choice question per requi
 Tried on real code: the sample application, plus two of our own projects (a FastAPI + React
 app and a FastAPI + Next.js app). That run removed three kinds of false alarm: `_id` columns
 that are not references, SQL assembled from fixed pieces (now "unclear", not "likely"), and
-a long list of routes the frontend reaches through a helper (now one finding). One known
-false alarm remains: a route protected by global middleware is reported as showing no
-access check.
+a long list of routes the frontend reaches through a helper (now one finding). In Express and
+Next.js a check in front of many routes is read now. In Python one known false alarm remains: a
+route protected by global middleware is reported as showing no access check.
 
 Still to do: two small codebases are not enough to know the false-alarm rate. The ownership check looks for the owner column's name
 anywhere in the handler's code, which is evidence, not proof. Queries assembled across
-variables, query builders, Django, and JavaScript backends are not read. Shapes compare
+variables, query builders, Django, and server actions of Next.js are not read. Shapes compare
 field names only, not types, and not what the frontend reads from a response. The
 requirements check matches wording with fixed patterns, so it covers four kinds of
 statement and has not been tried on a real requirements document. Model-proposed links are measured on nine made-up requirements only, with one small
 model; a stronger model has not been tried.
 
 Known limits of the frontend requests: an address and a route count as the same only if both
-have a fixed word, or both a value, in the same place. So the audit calls these "wrong now",
-although a route answers them: `/api/settings/theme` with `GET /api/settings/{key}`,
-`/api/${area}/orders` with `GET /api/admin/orders`, and `/reports/${id}.pdf` with
-`GET /reports/{name}`. None of our own projects has such a request.
+have a fixed word, or both a value, in the same place. A word where a route takes a value
+(`/api/settings/theme` with `GET /api/settings/{key}`) is a question, because nobody can see
+from outside whether the route knows that word. `/api/${area}/orders` with
+`GET /api/admin/orders` is a question too.
 
-These also give a false "wrong now", because the audit does not know what answers the request: a
-file in `public/` such as `/config.json`, a route of Next.js itself (`app/api/session/route.ts`),
-Express routes written as `app.route('/things').get(...)`, and a FastAPI router whose prefix is
-put together (`prefix=f"{API}/orders"`). So does a body in camelCase that Pydantic renames
-(`alias_generator=to_camel`).
+A body in camelCase that Pydantic renames (`alias_generator=to_camel`) still gives a false
+"wrong now".
 
-The requests of a client that is handed on through an index file (`export { api } from './http'`)
-are not read. In the database, a table that gets a new name with `ALTER TABLE ... RENAME TO` is
+In the database, a table that gets a new name with `ALTER TABLE ... RENAME TO` is
 known by its old name.
 
 Go beyond route decorators: which handler reads and writes which data, which checks run
@@ -282,17 +278,21 @@ Stage 7) but are written by hand, not generated from findings.
 
 ## Trials on real code
 
-`docs/real-code-trial.md` records three trials on applications we did not write: FastAPI,
-Flask and Express. First runs were mostly false alarms (35 findings across the three, 33
+`docs/real-code-trial.md` records trials on applications we did not write. The first three are
+FastAPI, Flask and Express. First runs were mostly false alarms (35 findings across the three, 33
 false); after the fixes they report two, one true and one open by design. With fourteen
 faults planted in copies of those applications the audit finds 12, or 13 with a permissions
-table. Read it before believing any claim in this file about what the audit can do.
+table. Three more, with mounted Express routers, Next.js and Prisma, began as badly: twelve
+false alarms in one, and "nothing is broken" in another of which no route had been read. After
+the fixes they give no false "wrong now", and 12 of 15 planted faults are found. Read it before
+believing any claim in this file about what the audit can do.
 
 The trials run on every change: `python trials/planted_faults.py`, and the `real-code` job
 in CI.
 
-JavaScript and TypeScript backends are read as text (`js_data_access.py`): Prisma calls and
-SQL strings. Query builders are not read.
+JavaScript and TypeScript backends are read as text: routers, route files and helpers in
+`js_frameworks.py`, Prisma calls and SQL strings in `js_data_access.py`. Query builders are not
+read.
 
 ## One report (built)
 

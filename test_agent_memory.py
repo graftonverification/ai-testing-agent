@@ -493,12 +493,13 @@ def test_a_person_can_take_a_fault_off_the_list(source, tmp_path):
 @pytest.mark.parametrize("text, reason", [
     ('{"mine": true}', "is not an agent memory file"),
     ('{"format": "ata-agent-memory/1", "runs": []}', "did not write down what each run looked at"),
-    ('{"format": "ata-agent-memory/2", "runs": [{"date"', "cannot be read"),
-    ('{"format": "ata-agent-memory/2", "runs": [{"date": "d"}], "faults": {}, "read": []}', "is damaged"),
-    ('{"format": "ata-agent-memory/2", "runs": [], "faults": {"finding: x": {"title": "x"}}, "read": []}', "is damaged"),
-    ('{"format": "ata-agent-memory/2", "runs": [], "faults": {"finding: x": {"title": "x", "first": "d", "last": "d", '
+    ('{"format": "ata-agent-memory/2", "runs": [], "faults": {}, "read": []}', "did not read everything that this one reads"),
+    ('{"format": "ata-agent-memory/3", "runs": [{"date"', "cannot be read"),
+    ('{"format": "ata-agent-memory/3", "runs": [{"date": "d"}], "faults": {}, "read": []}', "is damaged"),
+    ('{"format": "ata-agent-memory/3", "runs": [], "faults": {"finding: x": {"title": "x"}}, "read": []}', "is damaged"),
+    ('{"format": "ata-agent-memory/3", "runs": [], "faults": {"finding: x": {"title": "x", "first": "d", "last": "d", '
      '"seen_by": "source", "unread": []}}, "read": []}', "is damaged"),
-    ('{"format": "ata-agent-memory/2", "runs": []}', "is damaged"),
+    ('{"format": "ata-agent-memory/3", "runs": []}', "is damaged"),
 ])
 def test_a_memory_that_cannot_be_used_is_left_alone_and_the_run_is_not_a_pass(source, tmp_path, text, reason):
     memory = tmp_path / "memory.json"

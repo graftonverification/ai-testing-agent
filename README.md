@@ -145,9 +145,11 @@ python cli.py audit examples/audit-demo    # a small sample with planted problem
 ```
 
 `audit` reads the source and needs no model and no running application. It finds backend
-routes (FastAPI, Flask, Express), frontend requests (`fetch`, `axios` and what is made with
-`axios.create` or `ky.create`), OpenAPI specs and database tables (SQL `CREATE TABLE` in `.sql`
-files or Python strings, SQLAlchemy models), then reports where they disagree:
+routes (FastAPI, Flask, Express and its relatives, route files of Next.js), frontend requests
+(`fetch`, `axios`, `useSWR`, what is made with `axios.create` or `ky.create`, and helpers of the
+application's own around them), OpenAPI specs and database tables (SQL `CREATE TABLE` in `.sql`
+files or Python strings, SQLAlchemy and SQLModel models, `schema.prisma`), then reports where
+they disagree:
 
 - **Wrong now:** the frontend calls a route that does not exist; the spec documents an
   operation nobody implemented; the spec says a route needs authentication and the code
@@ -159,21 +161,32 @@ files or Python strings, SQLAlchemy models), then reports where they disagree:
   the backend requires that the frontend does not send or the spec does not list, and a
   response field the spec promises that the backend does not return. Frontend bodies are
   read from object literals and from TypeScript types.
-- **Likely to go wrong:** a field the frontend sends or the spec lists that the backend
-  ignores; a response field the spec does not mention; a route that changes data with no visible access check; a row
-  fetched by id with no sign that the caller owns it; SQL built by inserting a function
-  argument into the text; a GET that changes data; a route missing from the spec; a table with no primary
-  key; an `_id` column with no foreign key.
+- **Likely to go wrong:** a request whose router is mounted nowhere, although the application
+  mounts its others by name; a field the frontend sends or the spec lists that the backend
+  ignores; a response field the spec does not mention; a route that changes data with no visible
+  access check, or with one that lets strangers through; a row fetched by id with no sign that the
+  caller owns it; SQL built by inserting a function argument into the text; a GET that changes
+  data; a route missing from the spec; a table with no primary key; an `_id` column with no
+  foreign key.
 - **Unclear:** things the audit could not decide, for a person to look at. For example a
   frontend request whose address, server or method is not written in the source.
-- **Not examined:** stated every time, including any layer it did not find.
+- **Not examined:** stated every time, including any layer it did not find. If it found no
+  backend route, it says that nothing could be compared, and that this is not a pass.
+
+An Express router is followed to the file that mounts it, for its address and for the checks
+that stand in front of it. A check counts when it is a middleware or when the handler itself
+asks who the caller is, also through a function of the project. It does not count when its own
+code turns nobody away, as a `current_user` that hands back `None` or a middleware that always
+calls `next()`, and the handler never looks at what it found out. A route that changes data and
+is seen first by a `middleware.ts` or `proxy.ts` that looks at the caller is "unclear".
 
 The address of a request may be put together: `'/orders/' + id`, a template text with a
 constant of the same file in it, or a path behind the `baseURL` of a client. A request to
 another server by name is left out, and the report says how many there were. If a setting names
 the server of a client, nothing about its requests is "wrong now", because they may go to
-another backend. Of a client made with `ky`, only the address and the method are compared, not
-what it sends. If no route shows the base address of a client, such as `/backend`, and the rest
+another backend, unless most of what this client asks for has a route here. A request for a file
+in a `public` or `static` folder needs no route. Of a client made with `ky`, only the address and
+the method are compared, not what it sends. If no route shows the base address of a client, such as `/backend`, and the rest
 of the address fits a route, the audit takes it for a word that the development server removes.
 
 Add your requirements to check the code against them:
@@ -330,8 +343,9 @@ to another line or another file is not new. A finding that is gone counts as fix
 this audit could have shown it again: it read everything the earlier one read, the change did
 not just hide the code behind it, and the requirement or rule behind the finding is still
 there. If something that could be read before cannot be read now,
-the report says so and it exits 3: that is not a pass. `docs/audit-on-pull-requests.md` has a
-GitHub Actions example.
+the report says so and it exits 3: that is not a pass. A baseline saved by an earlier version is
+refused with exit code 2: save it again. `docs/audit-on-pull-requests.md` has a GitHub Actions
+example.
 
 ### In a real browser
 

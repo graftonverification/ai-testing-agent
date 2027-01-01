@@ -172,7 +172,9 @@ def handler_data(body: str, file: str, line: int, index: FunctionIndex) -> data_
                     data_access._IS_SQL_ANY_CASE.match(value)
                     and re.search(r"\b(query|execute|raw|run|all|get|prepare|sql)\w*\s*[(`]\s*$", text[max(0, begin - 80):begin])):
                 continue
-            built = text[begin] == "`" and "${" in value
+            # sql`... ${id}` and prisma.$queryRaw`... ${id}` pass the value on as a parameter.
+            tagged = re.search(r"(?:\$(?:queryRaw|executeRaw)|\bsql|\bSQL)\s*(?:<[^()]{0,200}>\s*)?\Z", text[max(0, begin - 240):begin])
+            built = text[begin] == "`" and "${" in value and not tagged
             found = data_access.parse_sql(_filled(value), where, start_line + text.count("\n", 0, begin), built)
             for access in found:
                 access.statement = data_access.mark(_filled(value))
