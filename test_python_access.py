@@ -195,6 +195,16 @@ def test_a_check_of_one_blueprint_does_not_stand_in_front_of_another_one(model, 
     assert _stranger(model({"app.py": source})) == happens
 
 
+@pytest.mark.parametrize("files, happens", [
+    ({"app.py": "from flask_login import current_user\n"}, "refused"), ({"app.py": "from auth import current_user\n", "auth.py": "from flask_login import current_user\n"}, "refused"),
+    ({"app.py": "from werkzeug.local import LocalProxy\ncurrent_user = LocalProxy(lambda: find())\n"}, "refused"),
+    ({"app.py": ""}, "let in"),                       # somebody took the sign-in away and forgot this line
+    ({"app.py": "def other():\n    current_user = find()\n    return current_user\n"}, "let in")])
+def test_a_current_user_that_comes_from_nowhere_is_nobody(model, files, happens):
+    source = FASTAPI + files["app.py"] + "@app.post('/orders')\ndef add(order: dict):\n    db.add(Order(**order, owner_id=current_user.id))\n"
+    assert _stranger(model({**files, "app.py": source})) == happens
+
+
 def test_a_decorator_that_stands_over_the_route_is_never_asked(model):
     source = f"import functools\n{STAR}app = Flask(__name__)\n\n\n" + AROUND.replace("INSIDE", "if 'user_id' not in session:\n            abort(401)")
     assert _stranger(model({"app.py": source + "@login_required\n@app.post('/orders')\ndef add():\n    db.execute('INSERT INTO orders (id) VALUES (1)')\n    return 'ok'\n"})) == "let in"

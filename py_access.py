@@ -126,6 +126,7 @@ class Application:
     made: Dict[str, str] = field(default_factory=dict)     # only_staff = RoleChecker("staff"): only_staff → RoleChecker
     classes: Dict[str, Optional[ast.ClassDef]] = field(default_factory=dict)      # None for two of one name
     guests: bool = False                                   # login_manager.anonymous_user = Guest: nobody is somebody here
+    proxies: FrozenSet[str] = frozenset()                  # the files with current_user = LocalProxy(...) at their top
     file_of: Dict[int, str] = field(default_factory=dict)  # the file of a function, by the id of its node
 
     def function(self, name: str, file: str) -> Optional[ast.AST]:
@@ -170,6 +171,8 @@ def application(trees: List[Tuple[str, ast.AST]], aliases: Dict[str, str], index
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 app.file_of[id(node)] = file
     app.optional = frozenset(optional)
+    app.proxies = frozenset(file for file, tree in trees for node in getattr(tree, "body", [])
+                            if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "current_user" for t in node.targets))
     return app
 
 
@@ -357,7 +360,7 @@ class Stranger:
         if name in env:
             return env[name]
         module, original = self.app.imported.get((file, name), ("", name))
-        if original == "current_user" and not self.app.index.get("current_user"):
+        if original == "current_user" and not self.app.index.get("current_user") and (module or file in self.app.proxies):
             self.met = True
             return NOBODY
         if module.startswith("flask") or module.startswith("quart"):
