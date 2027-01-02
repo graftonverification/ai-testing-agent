@@ -44,6 +44,7 @@ def test_sql_statements_are_read():
     ("REPLACE INTO orders (title) VALUES (?)", [("write", "orders")]),
     ("UPDATE orders AS o SET title = ? WHERE o.user_id = ?", [("write", "orders")]),
     ("UPDATE ONLY orders o SET title = ? WHERE o.user_id = ?", [("write", "orders")]),
+    ("DELETE FROM orders WHERE user_id IN (SELECT id FROM users WHERE gone)", [("write", "orders"), ("read", "users")]),
 ])
 def test_other_ways_to_write_a_statement_are_read(statement, touched):
     read = data_access.parse_sql(statement)
@@ -310,3 +311,64 @@ def test_a_sign_in_through_another_service_may_change_data_with_a_get(tmp_path, 
     (tmp_path / "schema.sql").write_text("CREATE TABLE users (id INTEGER PRIMARY KEY, seen INTEGER);\n")
     report = app_audit.audit(app_audit.build_model(str(tmp_path)))
     assert (f"GET {path} changes `users`" in _titles(report, "likely")) == reported
+
+
+# ── Ordinary statements against a real schema ─────────────────────────────────
+
+SHOP = ("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, email TEXT);\n"
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER, status TEXT, total REAL, created_at TIMESTAMP);\n")
+
+
+def _asked(tmp_path, statement):
+    (tmp_path / "schema.sql").write_text(SHOP)
+    (tmp_path / "app.py").write_text("from fastapi import Depends, FastAPI\napp = FastAPI()\n@app.get('/orders')\ndef every(db=Depends(get_db), user=Depends(current_user)):\n"
+                                     f"    return db.execute({statement!r})\n")
+    return _titles(app_audit.audit(app_audit.build_model(str(tmp_path))), "wrong_now")
+
+
+@pytest.mark.parametrize("statement", [
+    "SELECT id FROM orders WHERE status = 'removed from cart' AND user_id = ?",
+    "SELECT id FROM orders -- taken from the old list\nWHERE id = ?",
+    "SELECT id FROM orders /* it's set by a job from outside */ WHERE id = ?",
+    "SELECT o.id FROM orders o WHERE o.total > (SELECT AVG(p.total) FROM orders p WHERE p.user_id = o.user_id)",
+    "SELECT EXTRACT(MONTH FROM created_at), TRIM(BOTH ' ' FROM status) FROM orders WHERE id = ?",
+    "SELECT id FROM orders WHERE created_at::date >= ? AND total IS DISTINCT FROM ?",
+    "SELECT lower(status) AS short FROM orders WHERE short = ?",
+    'SELECT "id" FROM "public"."orders" WHERE "user_id" = ?',
+    "SELECT orders.id FROM orders, users WHERE orders.user_id = users.id",
+    "SELECT one FROM unnest(?) AS one",
+    "SELECT mine.id FROM (SELECT id FROM orders) AS mine WHERE mine.id = ?",
+    "SELECT id FROM auth.users WHERE id = ?",
+    "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'",
+    "SELECT id FROM orders WHERE :most >= total AND status ILIKE ? AND rowid = ?",
+    "UPDATE orders SET status = 'sent' FROM users u WHERE u.id = orders.user_id AND u.email = ?",
+    "DELETE FROM orders USING users WHERE users.id = orders.user_id AND users.email = ?",
+    "INSERT INTO orders (user_id, status) SELECT id, 'new' FROM users WHERE email = ? ON CONFLICT DO NOTHING",
+    "SELECT CASE WHEN total > 10 THEN 'big' ELSE 'small' END FROM orders WHERE NOT status = ? AND created_at < CURRENT_TIMESTAMP",
+    'UPDATE "orders" SET "status" = ? WHERE "id" = ? AND EXISTS (SELECT 1 FROM "users" u WHERE u."id" = ? AND u."email" IN (?))',
+    'INSERT INTO "orders" ("user_id", "status") SELECT u."id", ? FROM "users" u WHERE lower(u."email") = ?',
+    "DELETE FROM `orders` WHERE `user_id` IN (SELECT `id` FROM `users` WHERE `email` = ?)",
+    "UPDATE [orders] SET [status] = ? WHERE [user_id] IN (SELECT [id] FROM [users] WHERE [email] = ?)",
+    "UPDATE o SET status = ? FROM orders o JOIN users u ON u.id = o.user_id WHERE u.email = ?"])
+def test_an_ordinary_statement_is_no_fault(tmp_path, statement):
+    assert _asked(tmp_path, statement) == []
+
+
+@pytest.mark.parametrize("statement, missing", [
+    ("SELECT id FROM orders WHERE statuss = ?", "column `orders.statuss`"), ("UPDATE orders SET sent_at = ? WHERE id = ?", "column `orders.sent_at`"),
+    ("DELETE FROM orders WHERE owner = ?", "column `orders.owner`"), ('UPDATE "orders" SET "sent_at" = ? WHERE "id" = ?', "column `orders.sent_at`"),
+    ('UPDATE "orders" SET "status" = ? WHERE EXISTS (SELECT 1 FROM "parcels" p WHERE p."id" = ?)', "table `parcels`"), ("SELECT id FROM order_items WHERE id = ?", "table `order_items`"),
+    ("SELECT orders.id FROM orders, carts WHERE orders.id = carts.id", "table `carts`"), ("SELECT id FROM orders WHERE id IN (SELECT order_id FROM parcels)", "table `parcels`")])
+def test_a_name_that_the_database_does_not_know_is_still_found(tmp_path, statement, missing):
+    assert len(_asked(tmp_path, statement)) == 1 and missing in _asked(tmp_path, statement)[0]
+
+
+@pytest.mark.parametrize("check, looks", [
+    ("if order.user != user:\n        raise HTTPException(403)", True), ("if order not in user.orders:\n        raise HTTPException(404)", True),
+    ("if not user.can_access(order):\n        raise HTTPException(403)", True), ("if not user.canAccess(order):\n        raise HTTPException(403)", True),
+    ("found = db.query(Order).join(User).filter(User.id == user.id).first()", True),
+    ("if order.status != 'new':\n        raise HTTPException(409)", False), ("if order.user == 'nobody':\n        raise HTTPException(409)", False),
+    ("if order.id == other.id:\n        raise HTTPException(409)", False)])
+def test_ways_to_ask_whose_row_it_is(check, looks):
+    data = _data(f"def handler(order_id, db, user):\n    order = db.get(Order, order_id)\n    {check}\n    db.delete(order)\n")
+    assert (data_access.GUARD in data.checked) == looks

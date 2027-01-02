@@ -392,6 +392,24 @@ more fix (a row found with a query and then deleted). These three are missed:
 These three applications have now been used to improve the audit, so they are no longer a fair
 test of it. The next ones will be. They are not part of the check in CI.
 
+## Two reviews of that part
+
+Two reviewers who had not written the part about Express, Next.js and Prisma then tried to break it.
+Both were AI models, and they wrote 671 small applications for it. Their answer was that it was not
+ready, for three reasons:
+
+- **False "wrong now" on ordinary applications:** a router that a function of the application makes,
+  the settings of Next.js, a request to a page instead of a route, a word of SQL inside a text.
+- **Too little said:** a check that only its name made a check, such as a `requireAuth` whose code lets
+  everybody through.
+- **Small files that took minutes to read.** They had been written to be slow, and nothing said so.
+
+For 350 questions the right answer was known. Most of them were "what happens to somebody who is not
+signed in?". The audit got 177 of them wrong before the repairs and gets 22 wrong now. Of these 22,
+most are rows whose owner nobody checks while the audit says nothing. None is a false "wrong now".
+The questions have been used for the repairs, so the number says what was repaired, and not how the
+audit does on code that it has not seen.
+
 ## What these trials do not show
 
 - **Six applications, most of them small and well kept.** Larger and messier code will expose more.

@@ -38,12 +38,14 @@ import mmap
 import os
 import posixpath
 import re
+import stat
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, FrozenSet, Iterable, Iterator, List, NamedTuple, Optional, Sequence, Set, Tuple, Union
 
 import data_access
+import js_access
 import js_data_access
 import js_frameworks
 import shapes
@@ -71,6 +73,14 @@ AUTH_WORDS = re.compile(
 # A session of the database is not the session of a caller: get_session, get_async_session, get_db_session.
 NOT_AUTH = re.compile(r"^(get_|open_|create_|make_|yield_|request_|provide_)?(async_)?(db_|database_|sql_)?"
                       r"(db|session|database|settings|config|conn|connection)$", re.IGNORECASE)
+# What refuses for another reason than who is calling.
+_OF_SOMEBODY_ELSE = re.compile(r"csrf|captcha|limit|throttl", re.IGNORECASE)
+
+
+def _named_a_check(name: str) -> bool:
+    """Whether the name of a Python function says that it checks who is calling: get_current_user, and not verify_csrf."""
+    last = name.split(".")[-1]
+    return AUTH_WORDS.search(last) is not None and not NOT_AUTH.match(last) and not _OF_SOMEBODY_ELSE.search(last)
 
 
 @dataclass
@@ -86,12 +96,23 @@ class Route:
     # The request and response this route declares. None when the source does not state it.
     shape: Optional[shapes.Shape] = None
     router: str = ""  # the variable the route is declared on (app, router), to apply its prefix
-    handler_source: str = field(default="", repr=False)  # JavaScript routes: the text of the route call
+    # JavaScript routes: the text of the route call, what stands between the address and the handler, the handler, and what a
+    # request passes before all of that and has to do with its caller.
+    handler_source: str = field(default="", repr=False)
+    before: List[str] = field(default_factory=list, repr=False)
+    named: str = field(default="", repr=False)
+    at: int = field(default=0, repr=False)             # the place in its file: behind which checks it stands
+    made_in: str = field(default="", repr=False)       # Next.js: the file and the line of what is named
+    made_at: int = field(default=0, repr=False)
+    depends: List[str] = field(default_factory=list, repr=False)       # Python: what the routers on the way depend on
+    way: Tuple[js_frameworks.Verdict, ...] = field(default=(), repr=False)
     # Its router is mounted nowhere that this audit can see, so `path` is only how the address ends.
     front_unknown: bool = False
     in_library: bool = False     # a library answers it: export const { GET, POST } = handlers
     not_mounted: bool = False    # nothing mounts its router, although the application mounts its others
     idle_check: str = ""         # a check in front of it that lets everybody through, and whose answer nobody looks at
+    idle_why: str = ""           # what is wrong with that check, when it is something else
+    perhaps: str = ""            # what on the way may be a check, although nobody can tell from the source
     numbers: FrozenSet[str] = frozenset()    # the values in its address that are numbers: order_id of (order_id: int)
 
     @property
@@ -164,10 +185,14 @@ class AppModel:
     # data_access.mark → (the text, the files), and addresses, by their last fixed part → [(the text, the file)].
     loose_statements: Dict[str, Tuple[str, List[str]]] = field(default_factory=dict, repr=False)
     loose_addresses: Dict[str, List[Tuple[str, str]]] = field(default_factory=dict, repr=False)
+    before_all: str = ""    # a function of a Python application that sees every request first, and refuses some
+    also_there: Set[str] = field(default_factory=set)     # views, and tables that a migration in Python or JavaScript makes
     other_servers: int = 0  # frontend requests that go to another server, so there is nothing to compare them with
     libraries: Dict[str, str] = field(default_factory=dict)    # address → what answers every request behind it, no route here
+    pages: Dict[str, str] = field(default_factory=dict)        # address → the page of Next.js that answers it, see js_frameworks.pages
     gates: List[js_frameworks.Gate] = field(default_factory=list)  # files that see a request first and may turn it away
     server_actions: Dict[str, int] = field(default_factory=dict)   # file → functions of Next.js that a page calls directly
+    not_read: List[str] = field(default_factory=list)              # files that show a backend or a proxy whose routes are not read
 
     @property
     def files_read(self) -> int:
@@ -192,6 +217,25 @@ class AppModel:
         no file this audit can read: a wrong path, an empty checkout, or another language."""
         files = [f"`{name}`: {why}" for name, why in self.files_skipped.items() if self.matters(name, why)]
         return files if files or self.names_read else [f"`{Path(self.root).name}`: {NOTHING_TO_READ}"]
+
+    def not_compared(self) -> List[str]:
+        """Why nothing found wrong is no pass: no route was found in what was read. This audit knows the routes of some frameworks."""
+        return [NO_ROUTE + "."] if self.names_read and not self.routes else []
+
+
+NO_ROUTE = "No backend route was found, so the layers could not be compared"
+
+
+def one_line(text: str) -> str:
+    """Text of an application as it may stand in a report: on one line, and without characters that steer a terminal."""
+    return re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]+", " ", text)
+
+
+def safe(text: str) -> str:
+    """One line of a Markdown report. What an application says can open no tag, no comment, no link and no picture in it."""
+    text = one_line(text)
+    parts = re.split(r"(`[^`]+`)", text if text.count("`") % 2 == 0 else text.replace("`", "'"))
+    return "".join(part if at % 2 else part.replace("<", "&lt;").replace("](", "] (") for at, part in enumerate(parts))
 
 
 @dataclass
@@ -350,6 +394,13 @@ def read_given(path: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
+def _not_to_be_opened(path: Path, root: Path) -> str:
+    """Why a file is left alone: it stands outside the folder that is read, or opening it would wait without end."""
+    if path.is_symlink() and root not in path.resolve().parents:
+        return "a link to a place outside this folder"
+    return "" if stat.S_ISREG(path.stat().st_mode) else "not a regular file"
+
+
 def _public_files(root: Path) -> FrozenSet[str]:
     """Addresses of files that are handed out as they are: public/config.json → /config.json, static/a.css → /static/a.css."""
     found: Set[str] = set()
@@ -360,6 +411,35 @@ def _public_files(root: Path) -> FrozenSet[str]:
             for name in files:
                 found.update({"/".join(("", *parts[at + 1:], name)), "/".join(("", *parts[at:], name))})
     return frozenset(found)
+
+
+# What answers requests and is not read: a backend in another language, and a server in between that hands requests on.
+_BACKEND_BY_NAME = re.compile(r"(?:^|/)(?:\+server\.[jt]s|config/routes\.rb|routes/(?:web|api)\.php|\w*(?:Controller|Resource)\.(?:java|kt|cs|php)|main\.go|Program\.cs|mix\.exs)$")
+_HANDS_ON_BY_NAME = re.compile(r"(?:^|/)(?:[\w.-]*\.conf(?:\.template)?|nginx[\w.-]*|Caddyfile|vercel\.json|netlify\.toml|_redirects)$")
+_HANDS_ON = re.compile(r"\bproxy_pass\b|\breverse_proxy\b|['\"]rewrites['\"]\s*:|\[\[redirects\]\]|^/\S+\s+https?://\S+\s+200\b", re.MULTILINE)
+_BACKEND_IN_TEXT = re.compile(r"['\"]@nestjs/common['\"](?=[\s\S]*@Controller\()|^urlpatterns\s*\+?=|\bNextResponse\s*\.\s*rewrite\s*\(|(?:from|require\()\s*['\"]fastify['\"]", re.MULTILINE)
+
+
+def _not_read(root: Path, sources: Iterable[Tuple[str, str]], only_next: bool) -> List[str]:
+    """The files that show that something answers requests here whose routes this audit cannot read. A server in between
+    counts when only Next.js was read (`only_next`): else it leads to the backend that was read."""
+    found = [file for file, source in sources if _BACKEND_IN_TEXT.search(source) and not re.search(r"(?:^|/)urls\.py$", file) or
+             re.search(r"(?:^|/)urls\.py$", file) and "urlpatterns" in source or
+             re.search(r"(?:^|/)server/(?:api|routes)/", file) and re.search(r"\b(?:define\w*E|e)ventHandler\b", source)]      # Nuxt
+    for folder, below, files in os.walk(root):
+        below[:] = [name for name in below if name not in SKIP_DIRS and name not in ("tests", "test", "__tests__")]
+        for name in files:
+            rel = (Path(folder) / name).relative_to(root).as_posix()
+            if _BACKEND_BY_NAME.search(rel):
+                found.append(rel)
+            elif only_next and _HANDS_ON_BY_NAME.search(rel):
+                path = root / rel
+                try:
+                    if not _not_to_be_opened(path, root) and path.stat().st_size < MAX_FILE_BYTES and _HANDS_ON.search(read_source(path) or ""):
+                        found.append(rel)
+                except OSError:
+                    pass
+    return sorted(set(found))
 
 
 def _files(root: Path, suffixes: Sequence[str], model: AppModel, counts: Callable[[Path], bool] = lambda rel: True,
@@ -379,9 +459,12 @@ def _files(root: Path, suffixes: Sequence[str], model: AppModel, counts: Callabl
                 if rel.name not in SKIP_DIRS and not os.access(path, os.R_OK | os.X_OK):
                     model.files_skipped[name] = "a folder that could not be opened"
                 continue
-            if path.suffix.lower() not in suffixes or not (path.is_file() or path.is_symlink()):
+            if path.suffix.lower() not in suffixes:
                 continue
-            if path.stat().st_size > MAX_FILE_BYTES:
+            why = _not_to_be_opened(path, root)
+            if why:
+                pass
+            elif path.stat().st_size > MAX_FILE_BYTES:
                 why = TOO_LARGE if counts(rel) and large_counts(path) else ""
             else:
                 text = read_source(path)
@@ -403,7 +486,7 @@ def _left_out(rel: Path) -> bool:
 def _js_test(rel: Path) -> bool:
     """JavaScript that is not part of the running application: its tests, and what they use."""
     return bool(re.search(r"\.(test|spec|cy|stories)\.[cm]?[jt]sx?$", rel.name)) or any(
-        part in ("tests", "test", "__tests__", "__mocks__", "e2e", "cypress", "playwright") for part in rel.parts[:-1])
+        part in ("tests", "test", "__tests__", "mocks", "__mocks__", "e2e", "cypress", "playwright") for part in rel.parts[:-1])
 
 
 def _may_be_a_spec(rel: Path) -> bool:
@@ -491,26 +574,29 @@ def _auth_evidence(func: ast.AST, decorators: List[ast.AST], aliases: Optional[D
     for arg in (args.posonlyargs + args.args + args.kwonlyargs) if args and aliases else []:
         alias = _name(arg.annotation) if arg.annotation is not None else ""
         dep = aliases.get(alias.split(".")[-1])
-        if dep:
-            last = dep.split(".")[-1]
-            if AUTH_WORDS.search(last) and not NOT_AUTH.match(last):
-                evidence.append(f"Depends({dep})")
-    for name in _depends_names(func):
-        last = name.split(".")[-1]
-        if AUTH_WORDS.search(last) and not NOT_AUTH.match(last):
-            evidence.append(f"Depends({name})")
+        if dep and _named_a_check(dep):
+            evidence.append(f"Depends({dep})")
+    evidence += [f"Depends({name})" for name in _depends_names(func) if _named_a_check(name)]
     for decorator in decorators:
         name = _name(decorator)
         last = name.split(".")[-1]
         if last.lower() in HTTP_METHODS or last in ("route", "api_route"):
             continue
-        if AUTH_WORDS.search(last):
+        if AUTH_WORDS.search(last) and not _OF_SOMEBODY_ELSE.search(last):
             evidence.append(f"@{name}")
     return evidence
 
 
-_ANSWERS_ITSELF = {"abort", "HTTPException", "redirect", "RedirectResponse", "JSONResponse", "make_response"}
 _FAILS_FOR_STRANGERS = re.compile(r"^(decode|verify|validate|authenticate|check|introspect)")
+# What an application says to somebody who has no right: abort(401), HTTPException(status_code=403), Unauthorized().
+_NO_RIGHT = {401, 403}
+_SAYS_401 = re.compile(r"^(?:HTTP_401_\w+|UNAUTHORIZED|[Uu]nauthori[sz]ed\w*|NotAuthenticated|AuthenticationFailed|AuthenticationError)$")
+_SAYS_NO = re.compile(_SAYS_401.pattern[:-2] + r"|HTTP_403_\w+|FORBIDDEN|Forbidden\w*|PermissionDenied|PermissionError)$")
+# What a request says about its caller: current_user, g.user, request.user. Of its headers and cookies only those with such a name.
+_CALLER = re.compile(r"(?:^|\.)(?:current_user|current_identity|is_authenticated)(?:\.|$)|(?:^|\.)g\.\w*(?:user|account|member|role|admin|session|auth)\w*(?:\.|$)"
+                     r"|(?:^|\.)(?:request|req)\.(?:user|auth|authorization|state\.\w*(?:user|account|session|auth)\w*)(?:\.|$)", re.IGNORECASE)
+_SENT_ALONG = re.compile(r"(?:^|\.)(?:request|req)\.(?:headers|cookies|META|COOKIES)(?:\.|$)")
+_A_SECRET = re.compile(r"auth|token|key|secret|signature|session|user|account|sid\b|jwt|hmac", re.IGNORECASE)
 
 
 def _dependencies(func: ast.AST, aliases: Dict[str, str]) -> List[Tuple[str, str]]:
@@ -527,28 +613,195 @@ def _dependencies(func: ast.AST, aliases: Dict[str, str]) -> List[Tuple[str, str
     return found
 
 
-def _may_refuse(func: ast.AST, index: data_access.FunctionIndex, aliases: Dict[str, str], depth: int = 3) -> bool:
-    """Whether a function can turn a caller away: it raises or answers itself, or something that it asks does."""
-    nodes = list(ast.walk(func))
-    if not depth or any(isinstance(node, ast.Raise) or isinstance(node, ast.Call) and _name(node.func).split(".")[-1] in _ANSWERS_ITSELF
-                        for node in nodes):
+@dataclass
+class PythonChecks:
+    """What is needed to tell whether a check of a Python application turns anybody away."""
+    index: data_access.FunctionIndex
+    aliases: Dict[str, str]                                # annotated_aliases
+    optional: FrozenSet[str] = frozenset()                 # HTTPBearer(auto_error=False): it gives None for a stranger
+    made: Dict[str, str] = field(default_factory=dict)     # only_staff = RoleChecker("staff"): only_staff → RoleChecker
+    classes: Dict[str, Optional[ast.ClassDef]] = field(default_factory=dict)      # None for two of one name
+
+    def code_of(self, name: str) -> Optional[ast.AST]:
+        """The code that runs when a dependency is asked: the function, or __call__ of the class that the object is made of."""
+        last = name.split(".")[-1]
+        last = self.made.get(last, last)
+        there, cls = self.index.get(last, []), self.classes.get(last)
+        if len(there) == 1:
+            return there[0][1]
+        return next((part for part in cls.body if isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef)) and part.name == "__call__"), None) if cls else None
+
+
+def python_checks(trees: List[Tuple[str, ast.AST]], aliases: Dict[str, str], index: data_access.FunctionIndex) -> PythonChecks:
+    optional = {target.id for _, tree in trees for node in ast.walk(tree) if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)
+                and any(k.arg == "auto_error" and isinstance(k.value, ast.Constant) and k.value.value is False for k in node.value.keywords)
+                for target in node.targets if isinstance(target, ast.Name)}
+    known = PythonChecks(index, aliases, frozenset(optional))
+    for _, tree in trees:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef):
+                known.classes[node.name] = None if node.name in known.classes else node
+            elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Call) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                known.made.setdefault(node.targets[0].id, _name(node.value.func).split(".")[-1])
+    return known
+
+
+# except KeyError: a name or a field is missing. A token that is not valid fails in another way.
+_OF_SOMETHING_ELSE = re.compile(r"(?:^|\.)(?:KeyError|IndexError|AttributeError|ImportError|OSError|TimeoutError|ConnectionError)$")
+
+
+def _caught(func: ast.AST) -> Set[int]:
+    """What may fail in a function without an end to the request: the body of a try whose except goes on, as `except Exception: return None`."""
+    found: Set[int] = set()
+    for node in ast.walk(func):
+        if isinstance(node, ast.Try) and any(handler.type is None or not _OF_SOMETHING_ELSE.search(_name(handler.type)) for handler in node.handlers) \
+                and not any(isinstance(inner, ast.Raise) or isinstance(inner, ast.Call) and _name(inner.func).split(".")[-1] == "abort"
+                            for handler in node.handlers for part in handler.body for inner in ast.walk(part)):
+            found |= {id(inner) for part in node.body for inner in ast.walk(part)}
+    return found
+
+
+def _may_refuse(func: ast.AST, known: PythonChecks, depth: int = 3) -> bool:
+    """Whether a function can turn a caller away: it raises, or something that it asks does."""
+    caught = _caught(func)
+    nodes = [node for node in ast.walk(func) if id(node) not in caught]
+    if not depth or any(isinstance(node, ast.Raise) or isinstance(node, ast.Call) and _name(node.func).split(".")[-1] == "abort" for node in nodes):
         return True
-    asked = {name.split(".")[-1]: True for _, name in _dependencies(func, aliases)}      # what is not of this application may refuse
-    tried = {id(inner) for node in nodes if isinstance(node, ast.Try) for part in node.body for inner in ast.walk(part)}
+    asked = {name.split(".")[-1]: True for _, name in _dependencies(func, known.aliases)}      # what is not of this application may refuse
     for node in nodes:
         name = _name(node.func).split(".")[-1] if isinstance(node, ast.Call) else ""
-        if name in index and AUTH_WORDS.search(name) or _FAILS_FOR_STRANGERS.match(name) and id(node) not in tried:
+        if name in known.index and (AUTH_WORDS.search(name) or isinstance(node.func, ast.Name)) or _FAILS_FOR_STRANGERS.match(name):      # deny()
             asked.setdefault(name, True)
-    return any(len(index.get(name, [])) != 1 or _may_refuse(index[name][0][1], index, aliases, depth - 1)
-               for name in asked if not NOT_AUTH.match(name))
+    return any(len(known.index.get(name, [])) != 1 or _may_refuse(known.index[name][0][1], known, depth - 1)
+               for name in asked if not NOT_AUTH.match(name) and name not in known.optional)
 
 
-def _lets_strangers_pass(name: str, index: data_access.FunctionIndex, aliases: Dict[str, str]) -> bool:
+def _gives_nothing(node: ast.AST) -> bool:
+    """Whether this is what a function hands back for somebody it does not know: return None, return "", return SESSIONS.get(token)."""
+    value = node.value if isinstance(node, ast.Return) else None
+    return isinstance(node, ast.Return) and (value is None or isinstance(value, ast.Constant) and not value.value
+                                             or isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute) and value.func.attr == "get" and len(value.args) == 1
+                                             or isinstance(value, ast.Call) and _name(value.func).split(".")[-1] == "HTTPException")
+
+
+def _leaves_early(func: ast.AST, known: PythonChecks) -> bool:
+    """Whether a function hands something back to a caller who sends nothing, before anything in it could fail: `if not token: return GUEST`."""
+    sent = {a.arg for a in func.args.posonlyargs + func.args.args + func.args.kwonlyargs}
+    for step in func.body:
+        if isinstance(step, ast.If):
+            test = step.test
+            lacks = (test.operand if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not) else
+                     test.left if isinstance(test, ast.Compare) and isinstance(test.ops[0], (ast.Is, ast.Eq)) and isinstance(test.comparators[0], ast.Constant)
+                     and not test.comparators[0].value else None)
+            if lacks is None or not (isinstance(lacks, ast.Name) and lacks.id in sent or _SENT_ALONG.search(_name(lacks))):
+                return False
+            inner = [node for part in step.body for node in ast.walk(part)]
+            return isinstance(step.body[-1], ast.Return) and not any(
+                isinstance(node, ast.Raise) or isinstance(node, ast.Call) and (_name(node.func).split(".")[-1] == "abort" or any(
+                    _may_refuse(there[1], known) for there in known.index.get(_name(node.func).split(".")[-1], []))) for node in inner)
+        calls = [node for node in ast.walk(step) if isinstance(node, ast.Call)]
+        if isinstance(step, ast.Assign) and all(isinstance(call.func, ast.Attribute) and call.func.attr in ("get", "strip", "removeprefix", "replace", "split", "lower")
+                                                for call in calls) and (calls or _SENT_ALONG.search(ast.unparse(step.value))):
+            sent |= {target.id for target in step.targets if isinstance(target, ast.Name)}
+        elif not (isinstance(step, ast.Expr) and isinstance(step.value, ast.Constant)):
+            return False
+    return False
+
+
+def _lets_strangers_pass(name: str, known: PythonChecks) -> bool:
     """Whether a check of the application hands back nothing for a stranger, as in `return ""`, instead of refusing."""
-    there = index.get(name.split(".")[-1], [])
-    return len(there) == 1 and not _may_refuse(there[0][1], index, aliases) and any(
-        isinstance(node, ast.Return) and (node.value is None or isinstance(node.value, ast.Constant) and not node.value.value)
-        for node in data_access._walk_own(there[0][1]))
+    there = known.index.get(name.split(".")[-1], [])
+    if len(there) != 1:
+        return name.split(".")[-1] in known.optional
+    func = there[0][1]
+    if all(isinstance(part, ast.Pass) or isinstance(part, ast.Expr) and isinstance(part.value, ast.Constant) for part in func.body):
+        return False                                       # def current_user(): ... says nothing
+    if _leaves_early(func, known):
+        return True
+    falls_off = not isinstance(func.body[-1], (ast.Return, ast.Raise, ast.With, ast.AsyncWith, ast.Try)) and not any(
+        isinstance(node, (ast.Yield, ast.YieldFrom)) for node in data_access._walk_own(func))
+    return not _may_refuse(func, known) and (falls_off or any(_gives_nothing(node) for node in data_access._walk_own(func)))
+
+
+def _says_no(node: ast.AST, codes: Iterable[int] = _NO_RIGHT) -> bool:
+    return isinstance(node, ast.Constant) and type(node.value) is int and node.value in codes or isinstance(node, (ast.Name, ast.Attribute)) \
+        and (_SAYS_NO if 403 in codes else _SAYS_401).match(_name(node).split(".")[-1]) is not None
+
+
+def _asks_the_request(node: ast.AST) -> bool:
+    """Whether code reads what a request says about its caller: session["user"], current_user.is_admin, request.headers["Authorization"].
+    `session.get(Order, 7)` is the database."""
+    words = [inner.value for inner in ast.walk(node) if isinstance(inner, ast.Constant) and isinstance(inner.value, str)]
+    for inner in ast.walk(node):
+        name = _name(inner) if isinstance(inner, (ast.Name, ast.Attribute)) else ""
+        if name and (_CALLER.search(name) or _SENT_ALONG.search(name) and any(_A_SECRET.search(word) for word in words)):
+            return True
+        asked = (inner.comparators[0] if isinstance(inner, ast.Compare) and isinstance(inner.ops[0], (ast.In, ast.NotIn)) else
+                 inner.value if isinstance(inner, ast.Subscript) and isinstance(inner.slice, ast.Constant) else
+                 inner.func.value if isinstance(inner, ast.Call) and isinstance(inner.func, ast.Attribute) and inner.func.attr == "get"
+                 and inner.args and isinstance(inner.args[0], ast.Constant) else None)
+        if asked is not None and _name(asked).split(".")[-1] == "session":
+            return True
+    return False
+
+
+def _checks_in_code(func: ast.AST, known: PythonChecks) -> List[str]:
+    """What in the code of a Python handler checks its caller, besides its dependencies and decorators: an answer 401,
+    `if "user" not in session: return redirect(...)`, and require_login() of the application."""
+    nodes = list(ast.walk(func))
+    compared = {id(inner) for node in nodes if isinstance(node, ast.Compare) for inner in ast.walk(node)}      # if response.status == 401
+    if any(_says_no(node, {401}) and id(node) not in compared for node in nodes):
+        return ["refuses in its own code"]
+    held = {target.id for node in nodes if isinstance(node, ast.Assign) and _asks_the_request(node.value) for target in node.targets if isinstance(target, ast.Name)}
+    held |= {param for param, asked in _dependencies(func, known.aliases) if _THE_CALLER.search(f"{param} {asked}")}      # user=Depends(read_user)
+    for node in nodes:
+        if isinstance(node, ast.If) and (_asks_the_request(node.test) or any(isinstance(n, ast.Name) and n.id in held for n in ast.walk(node.test))):
+            if any(_says_no(n) or isinstance(n, (ast.Raise, ast.Return)) for part in node.body + node.orelse for n in ast.walk(part)):
+                return ["refuses in its own code"]
+        if isinstance(node, ast.Call) and not isinstance(node.func, ast.Call):
+            name = _name(node.func).split(".")[-1]
+            there = known.index.get(name, [])
+            if _named_a_check(name) and (
+                    len(there) == 1 and _may_refuse(there[0][1], known) or not there and re.match(r"(?:verify|require|check|ensure|validate)_", name)):
+                return [name]
+    return []
+
+
+def _perhaps_a_check(func: ast.AST, route: Route, known: PythonChecks) -> str:
+    """What of a Python route may be a check, although its name does not say so: a decorator nobody knows, or code that knows 401 and 403."""
+    for decorator in func.decorator_list:
+        name = _name(decorator)
+        if not (isinstance(decorator, ast.Call) and name.split(".")[-1] in HTTP_METHODS + ("route", "api_route")) and not _NO_CHECK.search(name):
+            return f"`@{name}`"
+    called = {_name(n.func).split(".")[-1] for n in ast.walk(func) if isinstance(n, ast.Call)}
+    codes = [func] + [known.index[name][0][1] for name in called if len(known.index.get(name, [])) == 1]
+    compared = {id(inner) for code in codes for node in ast.walk(code) if isinstance(node, ast.Compare) for inner in ast.walk(node)}      # if answer.status_code == 401
+    return f"the code of `{route.handler}`" if any(_says_no(n) and id(n) not in compared for code in codes for n in ast.walk(code)) else ""
+
+
+_THE_CALLER = re.compile(r"user|account|member|principal|identity|claims|token|session|caller|role|admin", re.IGNORECASE)
+# Decorators that have nothing to do with who is calling.
+_NO_CHECK = re.compile(r"cache|limit|cors|cross_origin|swag|doc|log|time|trace|metric|retry|valid|schema|json|template|inject|expect|marshal|response|wraps|csrf|staticmethod|classmethod", re.IGNORECASE)
+
+
+def _before_all(model: AppModel, trees: List[Tuple[str, ast.AST]], known: PythonChecks) -> None:
+    """Look for what sees every request first: @app.before_request, @app.middleware("http"). One that refuses strangers wherever
+    they go is a check of each route there. Of one that looks at the address nobody can tell which routes it lets through."""
+    for file, tree in trees:
+        for node in ast.walk(tree):
+            on = next((_name(d) for d in node.decorator_list if re.search(r"\.(?:before_(?:app_)?request|middleware)$", _name(d))), "") \
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) else ""
+            if on and (_checks_in_code(node, known) or any(_says_no(n) for n in ast.walk(node))):
+                whole = not on.endswith(".before_request") or not any(r.file == file and r.router == on.rpartition(".")[0] for r in model.routes) \
+                    or re.search(r"(?:^|\.)(?:app|application)$", on.rpartition(".")[0]) is not None
+                certain = _checks_in_code(node, known) and not re.search(r"attr='(?:path|endpoint|url|url_rule|blueprint|method)'", ast.dump(node))
+                for route in model.routes if certain else []:
+                    if route.file.endswith(".py") and not route.auth_evidence and (whole or route.file == file and route.router == on.rpartition(".")[0]):
+                        route.auth_evidence.append(f"{node.name} (before every request)")
+                model.before_all = model.before_all or ("" if certain else f"`{node.name}` in `{file}`, which sees every request first,")
+            if isinstance(node, ast.Call) and _name(node.func).split(".")[-1] == "add_middleware" and node.args \
+                    and AUTH_WORDS.search(_name(node.args[0])) and "Session" not in _name(node.args[0]):
+                model.before_all = model.before_all or f"`{_name(node.args[0])}` in `{file}`, which sees every request first,"
 
 
 def _looks_at(func: ast.AST, names: Set[str], index: data_access.FunctionIndex) -> bool:
@@ -557,7 +810,17 @@ def _looks_at(func: ast.AST, names: Set[str], index: data_access.FunctionIndex) 
     def has(*nodes: Optional[ast.AST]) -> bool:
         return any(isinstance(inner, ast.Name) and inner.id in names for node in nodes if node is not None for inner in ast.walk(node))
 
+    def asked_for(call: ast.Call) -> bool:
+        """filter_by(user_id=user), execute("... WHERE user_id = ?", (user,)) and len(user): a stranger gets no row, or an error."""
+        name = _name(call.func).split(".")[-1] if _name(call.func) else getattr(call.func, "attr", "")
+        return name in ("filter_by", "filter", "where", "get_by", "find_by", "len", "int", "iter", "next") or any(
+            isinstance(text, ast.Constant) and isinstance(text.value, str) and re.search(r"\bwhere\b", text.value, re.IGNORECASE) for text in ast.walk(call))
+
     for node in ast.walk(func):
+        if (isinstance(node, ast.Call) and has(*node.args, *(k.value for k in node.keywords)) and asked_for(node)
+                or isinstance(node, ast.Dict) and has(*(value for key, value in zip(node.keys, node.values) if key is None))
+                or isinstance(node, ast.Starred) and has(node.value)):
+            return True
         if (isinstance(node, (ast.If, ast.IfExp, ast.While, ast.Assert)) and has(node.test) or isinstance(node, (ast.Compare, ast.BoolOp)) and has(node)
                 or isinstance(node, (ast.Attribute, ast.Subscript)) and isinstance(node.value, ast.Name) and node.value.id in names
                 or isinstance(node, ast.Assign) and isinstance(node.value, ast.Name) and has(node.value)
@@ -566,14 +829,30 @@ def _looks_at(func: ast.AST, names: Set[str], index: data_access.FunctionIndex) 
     return False
 
 
-def _without_idle_checks(route: Route, func: ast.AST, index: data_access.FunctionIndex, aliases: Dict[str, str]) -> None:
-    """Take away the evidence of a check that lets strangers through, when the handler does not look at its answer."""
-    answers = _dependencies(func, aliases)
+def _judge_python_route(route: Route, func: ast.AST, known: PythonChecks) -> None:
+    """Take away the evidence of a check that lets strangers through, when the handler does not look at its answer, and look
+    for a check in the code of the handler itself."""
+    answers = _dependencies(func, known.aliases)
+    # A dependency that refuses a stranger is a check under any name: Depends(tenant), or Depends(only_staff) of a class with __call__.
+    for name in dict.fromkeys([asked for _, asked in answers] + _depends_names(func) + route.depends):
+        code = None if f"Depends({name})" in route.auth_evidence or _OF_SOMEBODY_ELSE.search(name) else known.code_of(name)
+        if code is not None and _checks_in_code(code, known) and not _lets_strangers_pass(name, known):
+            route.auth_evidence.append(f"Depends({name})")
     for evidence in list(route.auth_evidence):
         name = evidence[len("Depends("):-1] if evidence.startswith("Depends(") else ""
-        if name and _lets_strangers_pass(name, index, aliases) and not _looks_at(func, {param for param, asked in answers if asked == name}, index):
+        if name:
+            idle = _lets_strangers_pass(name, known) and not _looks_at(func, {param for param, asked in answers if asked == name}, known.index)
+        else:
+            there = known.index.get(evidence.lstrip("@").split(".")[-1], [])      # @login_required that only writes a log
+            idle = len(there) == 1 and not _may_refuse(there[0][1], known) and not any(
+                _says_no(n) or isinstance(n, ast.Call) and re.search(r"redirect|make_response|jsonify|Response", _name(n.func)) for n in ast.walk(there[0][1]))
+        if idle:
             route.auth_evidence.remove(evidence)
-            route.idle_check = name
+            route.idle_check = evidence if not name else name
+    if not route.auth_evidence:
+        route.auth_evidence = _checks_in_code(func, known)
+    if not route.auth_evidence:
+        route.perhaps = _perhaps_a_check(func, route, known)
 
 
 def _route_decorators(tree: ast.AST) -> Iterator[Tuple[ast.AST, ast.Call, ast.AST]]:
@@ -603,12 +882,15 @@ def python_routes(source: str, filename: str, aliases: Optional[Dict[str, str]] 
             for kw in decorator.keywords:
                 if kw.arg == "methods" and isinstance(kw.value, (ast.List, ast.Tuple)):
                     methods = [m.upper() for m in (_const(e) for e in kw.value.elts) if m] or methods
-        evidence = _auth_evidence(node, node.decorator_list, aliases)
+        place = node.decorator_list.index(decorator)
+        evidence = _auth_evidence(node, node.decorator_list[place:], aliases)
+        above = [] if evidence else [_name(d) for d in node.decorator_list[:place] if AUTH_WORDS.search(_name(d).split(".")[-1])]
         numbers = frozenset([a.arg for a in node.args.args + node.args.kwonlyargs if a.annotation is not None and _name(a.annotation) == "int"]
                             + re.findall(r"<int:(\w+)>", path) + re.findall(r"\{(\w+):int\}", path))
         for method in methods:
             routes.append(Route(method, path, filename, node.lineno, node.name, list(evidence),
-                                router=_name(decorator.func.value), numbers=numbers))
+                                router=_name(decorator.func.value), numbers=numbers, idle_check=f"@{above[0]}" if above else "",
+                                idle_why="it stands above the line that declares the route, so the route answers without it" if above else ""))
     return routes
 
 
@@ -649,13 +931,13 @@ def _module(file: str) -> str:
     return re.sub(r"(^|/)__init__$", "", re.sub(r"\.py$", "", file))
 
 
-def apply_router_prefixes(routes: List[Route], trees) -> List[ast.AST]:
-    """Give each route its full path: APIRouter(prefix=...) and include_router(..., prefix=...).
+def apply_router_prefixes(routes: List[Route], trees) -> Tuple[List[ast.AST], Dict[str, str], List[str]]:
+    """Give each route its full path: APIRouter(prefix=...), include_router(..., prefix=...) and app.mount('/shop', shop).
 
-    Dependencies declared on a router or an include apply to every route under it, so they
-    are added to the route's evidence of an access check. Returns where the prefixes stand that were used.
-    """
-    constants, imported = _string_constants(trees), _imports(trees)
+    Dependencies declared on a router or an include apply to every route under it, so they are added to the route's
+    evidence of an access check. Returns where the prefixes stand that were used, the addresses where something of a
+    library answers, and the files that let a library answer at addresses that do not stand there."""
+    constants, imported, of_file = _string_constants(trees), _imports(trees), dict(trees)
 
     def text_of(node: Optional[ast.AST]) -> Optional[str]:
         """The text of a prefix, also of f"{API}/orders" and API + "/orders". None when the source does not show it."""
@@ -674,16 +956,14 @@ def apply_router_prefixes(routes: List[Route], trees) -> List[ast.AST]:
         out = []
         for kw in call.keywords:
             if kw.arg == "dependencies":
-                for name in _depends_names(kw.value):
-                    last = name.split(".")[-1]
-                    if AUTH_WORDS.search(last) and not NOT_AUTH.match(last):
-                        out.append(f"Depends({name})")
+                out += _depends_names(kw.value)
         return out
 
     own: Dict[Tuple[str, str], Tuple[Optional[ast.AST], List[str]]] = {}     # (file, variable) → prefix, evidence
     blueprints: Set[Tuple[str, str]] = set()
     applications: Set[Tuple[str, str]] = set()
-    includes: List[Tuple[str, str, ast.AST, Optional[ast.AST], List[str]]] = []  # file, parent, child node, prefix, evidence
+    includes: List[Tuple[str, str, ast.AST, Optional[ast.AST], List[str], bool]] = []  # file, parent, child node, prefix, evidence, mounted
+    handed_back: Dict[Tuple[str, str], List[str]] = {}                       # (file, variable) → the functions that return it
     for file, tree in trees:
         for node in ast.walk(tree):
             if isinstance(node, (ast.Assign, ast.AnnAssign)) and isinstance(node.value, ast.Call):
@@ -697,11 +977,19 @@ def apply_router_prefixes(routes: List[Route], trees) -> List[ast.AST]:
                         blueprints.add((file, targets[0].id))
                     if kind == "FastAPI":
                         applications.add((file, targets[0].id))
-            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                    and node.func.attr in ("include_router", "register_blueprint") and node.args):
-                keyword = "url_prefix" if node.func.attr == "register_blueprint" else "prefix"
-                prefix = next((k.value for k in node.keywords if k.arg == keyword), None)
-                includes.append((file, _name(node.func.value), node.args[0], prefix, evidence_of(node)))
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for part in ast.walk(node):
+                    if isinstance(part, ast.Return) and isinstance(part.value, ast.Name):
+                        handed_back.setdefault((file, part.value.id), []).append(node.name)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("include_router", "register_blueprint", "mount"):
+                told = {k.arg: k.value for k in node.keywords}
+                if node.func.attr == "mount":                          # app.mount('/shop', shop)
+                    child, prefix = (told.get(name) or (node.args[i] if len(node.args) > i else None) for name, i in (("app", 1), ("path", 0)))
+                else:
+                    child = node.args[0] if node.args else told.get("router") or told.get("blueprint")
+                    prefix = told.get("url_prefix" if node.func.attr == "register_blueprint" else "prefix")
+                if child is not None:
+                    includes.append((file, _name(node.func.value), child, prefix, evidence_of(node), node.func.attr == "mount"))
     modules: Dict[str, List[str]] = {}
     for file, _ in trees:
         modules.setdefault(_module(file).rpartition("/")[2], []).append(file)
@@ -713,9 +1001,44 @@ def apply_router_prefixes(routes: List[Route], trees) -> List[ast.AST]:
         return [(f, name) for f in files if (f, name) in own] or [
             key for f in files if depth < 4 and (f, name) in imported for key in routers_in(*imported[(f, name)], depth + 1)]
 
+    def made_by(file: str, name: str) -> List[Tuple[str, str]]:
+        """The routers that a function of the application makes and returns: def make_router(db): router = APIRouter() ..."""
+        owner, _, name = name.rpartition(".")
+        if owner:                                      # orders.make(db), after `import orders` or `from app import orders`
+            module = "/".join(filter(None, imported.get((file, owner), ("", owner.replace(".", "/")))))
+        else:
+            module, name = imported.get((file, name), (_module(file), name))
+        return [(f, variable) for (f, variable), functions in handed_back.items() if functions == [name] and (f, variable) in own
+                and (_module(f) == module or _module(f).endswith("/" + module))]
+
+    def of_a_library(file: str, node: ast.AST, depth: int = 0) -> bool:
+        """Whether something that answers requests comes from a library: StaticFiles(directory='web'), GraphQLRouter(schema)."""
+        begins = node
+        while isinstance(begins, (ast.Call, ast.Attribute)):
+            begins = begins.func if isinstance(begins, ast.Call) else begins.value
+        if not isinstance(begins, ast.Name) or depth > 4:
+            return False
+        made = next((n.value for n in ast.walk(of_file[file]) if isinstance(n, ast.Assign) and isinstance(n.value, ast.Call)
+                     and any(isinstance(target, ast.Name) and target.id == begins.id for target in n.targets)), None)
+        if made is not None and made is not node:
+            return of_a_library(file, made, depth + 1)
+        module, name = imported.get((file, begins.id)) or next(
+            (("", a.name.partition(".")[0]) for n in ast.walk(of_file[file]) if isinstance(n, ast.Import) for a in n.names
+             if not a.asname and a.name.partition(".")[0] == begins.id), ("", ""))
+        if not name:
+            return False
+        whole = f"{module}/{name}".strip("/")
+        own_files = [f for f in of_file if module and (_module(f) == module or _module(f).endswith("/" + module)) or
+                     _module(f) == whole or _module(f).endswith("/" + whole)]
+        if len(own_files) == 1 and isinstance(node, ast.Name):         # from .graphql import graphql_app
+            return of_a_library(own_files[0], ast.Name(name), depth + 1)
+        return not own_files
+
     def child_key(file: str, node: ast.AST) -> Optional[Tuple[str, str]]:
         matches: List[Tuple[str, str]] = []
-        if isinstance(node, ast.Name):
+        if isinstance(node, ast.Call):                 # app.include_router(make_router(db))
+            matches = made_by(file, _name(node.func))
+        elif isinstance(node, ast.Name):
             if (file, node.id) in own:
                 return file, node.id
             matches = routers_in(*imported[(file, node.id)]) if (file, node.id) in imported else []
@@ -728,49 +1051,64 @@ def apply_router_prefixes(routes: List[Route], trees) -> List[ast.AST]:
                                   _module(k[0]).rpartition("/")[2] == module.split(".")[-1]]
         return matches[0] if len(matches) == 1 else None
 
-    parents: Dict[Tuple[str, str], Tuple[Optional[Tuple[str, str]], Optional[ast.AST], List[str]]] = {}
-    for file, parent, child, prefix, evidence in includes:
+    parents: Dict[Tuple[str, str], List[Tuple[Optional[Tuple[str, str]], Optional[ast.AST], List[str]]]] = {}
+    every_one_named, libraries, somewhere = True, {}, []
+    for file, parent, child, prefix, evidence, mounted in includes:
         key = child_key(file, child)
         parent_key = (file, parent) if (file, parent) in own else None
-        if key is not None and key not in parents:
-            parents[key] = (parent_key, prefix, evidence)
-    every_one_named = all(child_key(file, child) for file, _, child, _, _ in includes)      # and not: for r in routers: app.include_router(r)
+        if key is not None:
+            parents.setdefault(key, []).append((parent_key, prefix, evidence))
+            if mounted:
+                applications.add(key)
+        elif of_a_library(file, child):
+            address = text_of(prefix)
+            if address and address.strip("/"):
+                libraries[address] = f"`{_name(child)}` in `{file}`"
+            elif not mounted:                                          # app.mount('/', StaticFiles(...)) only hands out files
+                somewhere.append(file)
+        elif not mounted:                                              # for r in routers: app.include_router(r)
+            every_one_named = False
     used: List[ast.AST] = []
 
-    def resolve(key, depth: int = 0) -> Tuple[Optional[str], List[str]]:
+    def resolve(key, depth: int = 0) -> List[Tuple[Optional[str], List[str]]]:
+        """What stands in front of the routes of a router, and what is asked there: one for each address where it is mounted."""
         prefix, evidence = own.get(key, (None, []))
         used.extend([prefix] if prefix is not None else [])
-        if key in parents and depth < 8:
-            parent_key, include_prefix, include_evidence = parents[key]
+        found: Dict[Optional[str], List[str]] = {}
+        for parent_key, include_prefix, include_evidence in parents.get(key, []) if depth < 8 else []:
             used.extend([include_prefix] if include_prefix is not None else [])
-            above, above_evidence = resolve(parent_key, depth + 1) if parent_key else ("", [])
-            if key in blueprints and include_prefix is not None:       # Flask takes this one in place of the blueprint's own
-                prefix = None
-            texts = [above, text_of(include_prefix), text_of(prefix)]
-            return None if None in texts else "".join(filter(None, texts)), above_evidence + include_evidence + evidence
-        return text_of(prefix), list(evidence)
+            for above, above_evidence in resolve(parent_key, depth + 1) if parent_key else [("", [])]:
+                # Flask takes the prefix of register_blueprint in place of the blueprint's own.
+                texts = [above, text_of(include_prefix), "" if key in blueprints and include_prefix is not None else text_of(prefix)]
+                # An application that is mounted does not run what the other one asks for.
+                asked = ([] if key in applications else above_evidence) + include_evidence + evidence
+                found.setdefault(None if None in texts else "".join(filter(None, texts)), asked)
+        return list(found.items())[:MOST_MOUNTED] or [(text_of(prefix), list(evidence))]
 
-    for route in routes:
+    for route in list(routes):
         if not route.router or not route.file.endswith(".py"):
             continue
         key = (route.file, route.router.split(".")[-1])
-        prefix, evidence = resolve(key)
-        route.front_unknown = prefix is None
-        route.not_mounted = bool(parents) and every_one_named and key in own and key not in parents and key not in applications
-        if prefix:
-            route.path = (prefix.rstrip("/") + "/" + route.path.lstrip("/")) if route.path not in ("", "/") \
-                else prefix.rstrip("/") + route.path
-        for item in evidence:
-            if item not in route.auth_evidence:
-                route.auth_evidence.append(item)
-    return used
+        alone = key in own and key not in parents and key not in applications
+        path, before = route.path, list(route.auth_evidence)
+        for at, (prefix, evidence) in enumerate(resolve(key)):
+            one = dataclasses.replace(route, path=path, auth_evidence=list(before)) if at else route
+            one.front_unknown = prefix is None or alone and not every_one_named
+            one.not_mounted = alone and every_one_named and bool(parents)
+            if prefix:
+                one.path = prefix.rstrip("/") + ("/" + path.lstrip("/") if path not in ("", "/") else path)
+            one.depends = evidence
+            one.auth_evidence += [f"Depends({name})" for name in dict.fromkeys(evidence) if _named_a_check(name) and f"Depends({name})" not in before]
+            if at:
+                routes.append(one)
+    return used, libraries, somewhere
+
+
+MOST_MOUNTED = 12       # the addresses that are followed for one router
 
 
 # ── Backend and frontend: JavaScript / TypeScript ─────────────────────────────
 
-_EXPRESS = re.compile(
-    r"\b(\w+)\.(get|post|put|patch|delete)\(\s*(['\"`])(/[^'\"`]*)\3\s*,([^\n]*)", re.IGNORECASE
-)
 _METHODS = "get|post|put|patch|delete"
 _TYPED = r"\s*(?:<[^;()'\"`]{0,200}>)?\s*"                # axios.get<Order[]>(...)
 _QUOTED = r"(?P<quote>['\"`])(?P<url>(?:[^\\]|\\.)*?)(?P=quote)"
@@ -781,7 +1119,7 @@ _METHOD_URL = re.compile(
 _URL_OPTION = re.compile(r"\burl\s*:\s*" + _QUOTED, re.DOTALL)
 _SWR = re.compile(r"(?<![\w$.])useSWR(?:Immutable)?\s*(?:<[^()]{0,200}>)?\s*(?=\()")
 # router.post(PATHS.purge, handler), in a file that uses Express
-_EXPRESS_DYNAMIC = re.compile(r"\b(\w+)\.(?:get|post|put|patch|delete)\(\s*[A-Za-z_$][^,()\n]*,")
+_EXPRESS_DYNAMIC = re.compile(r"\b(\w+)\.(?:get|post|put|patch|delete|all)\s*(?:<[^()]{0,200}>)?\(\s*(?:[A-Za-z_$][^,()\n]*|`\$\{[^`\n]*`|\[[^\]\n]*\]),")
 _METHOD_OPTION = re.compile(r"\bmethod\s*:\s*['\"`](\w+)['\"`]", re.IGNORECASE)
 # What calls the backend besides fetch: axios, and what is made of it. const http = axios.create({...})
 _MAKES_A_CLIENT = r"(?P<library>axios|ky)\s*\.\s*(?:create|extend)\s*\("
@@ -799,8 +1137,6 @@ _HERE = re.compile(r"(?!\w+:)|https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::
 # may be this application, on another machine or in another container.
 _NAMED_SERVER = re.compile(r"https?://(?![\d.]+(?![\w.-]))(?:[\w-]+\.)+(?!(?:local|internal|localhost|lan|test)(?![\w.-]))[\w-]+(?![\w.$-])")
 _DEFAULT_EXPORT = re.compile(r"(?:\bexport\s+default|\bmodule\.exports\s*=)\s*(?:(?P<made>" + _MAKES_A_CLIENT + r")|(?P<name>[A-Za-z_$][\w$]*))")
-_IMPORTED = re.compile(r"\bimport\s+(?P<names>[\w$\s{},*]{1,400}?)\s+from\s*['\"](?P<file>[^'\"\n]+)['\"]"
-                       r"|\b(?:const|let|var)\s+(?P<taken>[\w$]+|\{[^}]{1,400}\})\s*=\s*require\(\s*['\"](?P<from>[^'\"\n]+)['\"]")
 _EXPRESS_OBJECTS = {"app", "router", "api", "server", "routes"}
 
 
@@ -834,51 +1170,84 @@ def _is_guard(name: str) -> bool:
 
 
 def js_routes(source: str, filename: str, clients: Iterable[str] = (), routers: Iterable[str] = ()) -> List[Route]:
-    """The Express routes in a file. `routers` are the names it gives to express.Router()."""
-    routes, found = [], []
-    for m in _EXPRESS.finditer(source):
-        obj, method, _, path, _rest = m.groups()
-        # The whole call, which a formatter may have spread over several lines.
-        found.append((obj, method.upper(), path, m.start(), shapes._balanced(source, source.index("(", m.start())) or m.group(0)))
-    # router.route('/:id').get(readOrder).delete(requireAdmin, removeOrder)
-    found += [(obj, method, path, at, "('', " + call[1:]) for obj, method, path, at, call in js_frameworks.chained(source)]
-    for obj, method, path, at, call in found:
-        if obj not in routers and (obj in clients or obj.lower() not in _EXPRESS_OBJECTS and not obj.lower().endswith("router")):
+    """The routes of Express, Koa and Hono in a file. `routers` are the names it gives to express.Router(). The method is "" for
+    app.all(). Who checks the caller is found later, see _who_checks."""
+    routes = []
+    for found in js_frameworks.declared(source):
+        name = found.router.lower()
+        if found.router not in routers and (found.router in clients or name not in _EXPRESS_OBJECTS and not name.endswith("router")
+                                            or name in ("api", "routes") and _is_a_part(found.router, source)):
             continue  # axios.get("/x", ...) and similar are calls, not routes
-        # The middleware is whatever stands between the path and the handler function.
-        before_handler = re.split(r"=>|\bfunction\b|\basync\b", call.split(",", 1)[1] if "," in call else "")[0]
-        names = [name for name in re.findall(r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*", before_handler)
-                 if name not in ("req", "res", "next")]
-        # A handler that is only named here, orders.create, is read as if it were called: its code stands elsewhere.
-        named_here = "".join(f"; {name}()" for name in names if "=>" not in call and "function" not in call)
-        routes.append(Route(method, path, filename, _line(source, at), "", [name for name in names if _is_guard(name)][:3],
-                            router=obj, handler_source=call + named_here))
+        parts = [part.strip() for given in found.given
+                 for part in (shapes._split_top(given[1:-1], ",") if given.startswith("[") else [given]) if part.strip()]
+        if not found.method and (not parts or "*" in found.path or _is_guard(parts[-1].partition("(")[0]) or js_frameworks.hands_on(parts[-1])):
+            continue  # app.all('/orders', requireUser) stands in front of the routes there, and answers nothing
+        routes += [Route(found.method, address, filename, _line(source, found.at), router=found.router, at=found.at, before=parts[:-1],
+                         named=parts[-1] if parts else "", handler_source=found.call)
+                   for address in js_frameworks.addresses_of(found.path)]
     return routes
 
 
+def _is_a_part(name: str, source: str) -> bool:
+    """Whether `api` in this file is this.api of a class that was given one: it sends requests, and declares no routes."""
+    return bool(re.search(r"\bthis\s*\.\s*" + name + r"\b(?!\s*(?::[^=;\n]*)?=)", source)) and not re.search(
+        r"\b" + name + r"\s*(?::[^=;\n]*)?=\s*(?:new\s+)?[\w.]*(?:express|Router|Hono|Koa)\w*\(", source)
+
+
 def _place_js_routes(model: AppModel, routers: js_frameworks.Routers) -> None:
-    """Put what stands in front of an Express route on its address, with the checks that a request passes on the way."""
+    """Put what stands in front of an Express route on its address, with what a request passes on the way there."""
     placed: List[Route] = []
     for route in model.routes:
         if not route.router or route.file.endswith(".py"):
             placed.append(route)
             continue
+        if (route.file, route.line, route.path, route.named) in routers.in_front:
+            continue                                                # app.delete('/orders/:id', requireUser), and the route behind it
         router = (route.file, route.router)
         fronts = routers.fronts(router)
         route.front_unknown = not fronts
         route.not_mounted = not fronts and routers.forgotten(router)
-        own = routers.guards(router, route.line, route.path) + route.auth_evidence
-        for front in fronts or [js_frameworks.Front("")]:
+        own = routers.checks(router, route.at, route.path, route.method)
+        unseen = js_frameworks.Front("", (js_frameworks.Verdict(js_frameworks.PERHAPS, "what stands in front of its router, which was not found,"),))
+        for front in fronts or [unseen]:
             placed.append(dataclasses.replace(route, path=js_frameworks.join(front.path, route.path),
-                                              auth_evidence=list(dict.fromkeys(own + list(front.guards)))[:3]))
+                                              way=tuple(dict.fromkeys([*own, *front.checks]))))
     model.routes = placed
+
+
+def _who_checks(route: Route, checks: js_access.Checks, index: js_data_access.FunctionIndex) -> None:
+    """Find the handler of a JavaScript route, who checks its caller, and what it reads and writes."""
+    handler = (checks.handler(route.made_in or route.file, route.made_at or route.line, route.named) if route.named else
+               js_access.Handler(route.file, route.line, route.handler_source))
+    seen = checks.look(route.file, route.before, route.way, handler, route.made_in)
+    route.auth_evidence, route.perhaps = seen.evidence, seen.perhaps
+    route.idle_check, route.idle_why = seen.idle.name, seen.idle.why
+    # What stands in front of the handler and checks nobody may load rows for it: loadOrder, in router.get('/:id', loadOrder, show).
+    others = [found for part in route.before for found in [checks.handler(route.file, route.line, part)]
+              if found.code and not js_access.is_inline(part) and checks.judge(route.file, part).kind not in (js_frameworks.GUARD, js_frameworks.IDLE)]
+    elsewhere = [found for found in [handler, *others] if (found.file, found.line) != (route.file, route.line)] if route.named else []
+    here = not route.made_in or (route.made_in, route.made_at) == (route.file, route.line) or not handler.code
+    if here and route.made_in and handler.code and handler.code not in route.handler_source:
+        route.handler_source += "\n" + handler.code              # export default withUser(handler): `handler` stands further up
+    route.data = js_data_access.handler_data(route.handler_source if here else "", route.file, route.line, index, elsewhere)
+    route.data.checked |= checks.of_the_row(route.before, route.file) | checks.of_the_row(handler.wrappers, route.made_in or route.file)
 
 
 def next_routes(filename: str, modules: js_frameworks.Modules) -> List[Route]:
     """The routes of a Next.js file, whose address is its place. The method is "" for one that answers every method."""
-    address = js_frameworks.next_address(filename) if filename in modules.sources else ""
-    return [Route(handler.method, address, filename, handler.line, handler_source=handler.code, in_library=not handler.code)
+    address = js_frameworks.next_address(js_frameworks.page_of(filename, modules)) if filename in modules.sources else ""
+    return [Route(handler.method, address, filename, handler.line, handler_source=handler.code, in_library=not handler.code,
+                  named=handler.named, made_in=handler.made_in, made_at=handler.made_at)
             for handler in js_frameworks.next_handlers(filename, modules)] if address else []
+
+
+def _without_hono(model: AppModel, modules: js_frameworks.Modules, routers: js_frameworks.Routers) -> None:
+    """Leave out app/api/[[...route]]/route.ts with GET = handle(app): the routes of that Hono application are read one by one."""
+    def handed_over(route: Route) -> bool:
+        given = re.match(r"\s*=\s*handle\(\s*([\w$]+)\s*\)", route.handler_source or "")
+        made = modules.inside(route.file, given.group(1)) if given and route.takes_the_rest else None
+        return bool(made) and made[1] in routers.made.get(made[0], {})
+    model.routes = [route for route in model.routes if not handed_over(route)]
 
 
 def _for_every_method(model: AppModel) -> None:
@@ -887,16 +1256,22 @@ def _for_every_method(model: AppModel) -> None:
     for call in model.calls:
         if call.path and call.method in _ALL_METHODS:
             asked.setdefault(normalize_path(call.path), set()).add(call.method)
-    model.routes = [dataclasses.replace(route, method=method) for route in model.routes
-                    for method in ([route.method] if route.method else sorted(asked.get(route.key[1], ())) or ["GET"])]
+    named: Dict[str, Set[str]] = {}
+    for route in model.routes:
+        if route.method:
+            named.setdefault(route.key[1], set()).add(route.method)
+    model.routes = [dataclasses.replace(route, method=method) for route in model.routes for method in (
+        [route.method] if route.method else sorted(asked.get(route.key[1], set()) - named.get(route.key[1], set()))
+        or ([] if route.key[1] in named else ["GET"]))]
 
 
 def _js_hidden_routes(source: str) -> int:
-    """How many Express routes a file declares without writing the path there."""
-    if not re.search(r"['\"`]express['\"`]", source):
+    """How many routes of Express, Koa or Hono a file declares without writing the path there."""
+    if not re.search(r"['\"`](?:express|hono|koa|koa-router|@koa/router|@hono/[\w-]+)['\"`/]", source):
         return 0
     return len([m for m in _EXPRESS_DYNAMIC.finditer(source)
-                if m.group(1).lower() in _EXPRESS_OBJECTS or m.group(1).lower().endswith("router")])
+                if m.group(1).lower() in _EXPRESS_OBJECTS or m.group(1).lower().endswith("router")]
+               ) + len(re.findall(r"\b\w+\s*\.\s*openapi\s*\(", source))       # app.openapi(route, handler) of Hono
 
 
 def _base_of(options: str) -> str:
@@ -906,7 +1281,7 @@ def _base_of(options: str) -> str:
     if given:
         return given.group("url")
     nothing = re.match(r"\(\s*[){]", options) and not re.search(r"\bbaseURL\b|\bprefixUrl\b|\.\.\.", options)
-    named = re.search(r"\b(?:baseURL|prefixUrl)\s*:\s*([\w$.]+)\s*[,}]", options)
+    named = re.search(r"\b(?:baseURL|prefixUrl)\s*:\s*([A-Za-z_$][\w$.]*)\s*(?:[,}]|\|\||\?\?|\(\s*\)|!)", options)
     return "" if nothing else "${" + named.group(1) + "}" if named else _NO_BASE_SHOWN
 
 
@@ -950,7 +1325,7 @@ def js_clients(sources: Union[js_frameworks.Modules, Iterable[Tuple[str, str]]])
 
     names = {file: dict(found) for file, found in own.items()}
     for file, source in sources:
-        for m in _IMPORTED.finditer(source):
+        for m in js_frameworks.IMPORTED.finditer(source):
             address = m.group("file") or m.group("from")
             taken = m.group("names") or m.group("taken")
             whole = re.match(r"\s*([\w$]+)", taken)
@@ -963,6 +1338,11 @@ def js_clients(sources: Union[js_frameworks.Modules, Iterable[Tuple[str, str]]])
                 for given, _, here in re.findall(r"([\w$]+)\s*((?:\bas\b|:)\s*([\w$]+))?", re.sub(r"^[^{]*", "", taken)):
                     if given in own[there] and given != "axios":
                         names[file][here or given] = own[there][given]  # import { http as api } from './clients'
+        for name in modules.taken[file]:
+            at = modules.inside(file, name)                      # handed on by a file in between: export { http } from './clients'
+            client = own.get(at[0], {}).get(at[1]) if at and at[1] and at[1] != "axios" else exported.get(at[0]) if at else None
+            if client and at[0] != file:
+                names[file].setdefault(name, client)
     return names
 
 
@@ -979,6 +1359,7 @@ def js_calls(source: str, filename: str, clients: Optional[Dict[str, Client]] = 
 
     declared = Counter(re.findall(r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)", source))
     constants = {m.group("name"): m.group("url") for m in _CONSTANT.finditer(source) if declared[m.group("name")] == 1}
+    settings = js_frameworks.settings(source)
 
     def spelled_out(url: str) -> str:
         """The address with the text of a constant in its place: `${API_URL}/${id}` is /api/orders/${id}."""
@@ -996,7 +1377,9 @@ def js_calls(source: str, filename: str, clients: Optional[Dict[str, Client]] = 
             base = _NO_BASE_SHOWN                          # what stands behind the base cannot be told
         url = f"{base.rstrip('/')}/{url.lstrip('/')}" if base else url
         shape = shape or shapes.Shape(source="the frontend", hidden={"body", "query"})
-        calls.append(ApiCall(method.upper(), _url_path(url), filename, _line(source, at), url, shape, base or front, written))
+        setting = re.match(r"\$\{([^}]*)\}(?=/)", url)        # ${API_URL}/orders: the setting says which server it is
+        server = (settings.get(setting.group(1).strip()) or setting.group()) if setting else ""
+        calls.append(ApiCall(method.upper(), _url_path(url), filename, _line(source, at), url, shape, base or front or server, written))
 
     for m in _FETCH.finditer(source):
         if any(m.start() in place for place in ways.passing_on):
@@ -1004,8 +1387,9 @@ def js_calls(source: str, filename: str, clients: Optional[Dict[str, Client]] = 
         asked = shapes.arguments_of(source, m.start())
         address = shapes.address_of(asked[0] if asked else "")
         address = address if address[0] else (m.group("url"), [m.group("url")])
-        add(shapes.method_of(asked[1] if len(asked) > 1 else "") if asked else "", address, m.start(),
-            shapes.call_shape(source, m.start(), address[0]))
+        options = asked[1] if len(asked) > 1 else ""
+        add(shapes.method_of(options) if asked else "", address, m.start(), shapes.call_shape(source, m.start(), address[0]),
+            _base_of(f"({options})") if re.search(r"\bbaseURL\b", options) else "")           # $fetch of Nuxt
     for sent in ways.sent:
         address = shapes.address_of(sent.given)
         written = address[0] or js_frameworks.written_in(sent.given)
@@ -1017,9 +1401,11 @@ def js_calls(source: str, filename: str, clients: Optional[Dict[str, Client]] = 
         else:
             not_told(sent.at, sent.given)
     for m in _SWR.finditer(source):                         # useSWR('/api/orders', fetcher)
-        asked = next((text for text in re.split(r"\s[?:]\s", (shapes.arguments_of(source, m.end()) or [""])[0]) if text[:1] in "'\"`"), "")
-        if js_frameworks.written_in(asked).startswith("/"):
-            add("GET", (js_frameworks.written_in(asked), [js_frameworks.written_in(asked)]), m.start())
+        given = shapes.arguments_of(source, m.end()) or [""]
+        asked = next((text for text in re.split(r"\s[?:]\s|&&", re.sub(r"^\(\s*\)\s*=>\s*", "", given[0])) if text.strip()[:1] in tuple("'\"`")), "").strip()
+        front = js_frameworks.fetched_by(given[1].strip() if len(given) > 1 else "", ways.helpers)
+        if js_frameworks.written_in(asked).startswith("/") and front is not None:
+            add("GET", (js_frameworks.written_in(asked), [js_frameworks.written_in(asked)]), m.start(), base=front)
     client = r"(?<![\w$])(?P<client>" + "|".join(sorted(map(re.escape, clients))) + ")"
     direct = re.compile(client + r"\.\$?(?P<method>" + _METHODS + ")" + _TYPED + r"\(\s*" + _QUOTED, re.DOTALL)   # Nuxt has $get too
     for m in direct.finditer(source):
@@ -1067,11 +1453,12 @@ def _settle_requests(model: AppModel) -> None:
     by a name, one of which only the beginning or the end stands there, one that a server in between passes on, and one
     to a server with a name of its own or named by a setting."""
     keys, calls = {r.key for r in model.routes}, []
+    defined = _Known(keys)
     routes = {(r.method, _parts(r.path)) for r in model.routes}
     ends = {(method, "/" + "/".join(parts[k:])) for method, parts in routes for k in range(len(parts))}
 
     def answered(call: ApiCall) -> bool:
-        return any(_match((method, call.key[1]), keys) for method in ([call.method] if call.method else _ALL_METHODS))
+        return any((method, call.key[1]) in defined for method in ([call.method] if call.method else _ALL_METHODS))
 
     def may_be(call: ApiCall) -> bool:
         """Whether a route fits what the source shows of the address: /api/orders/open fits /api/order${...}, and
@@ -1095,7 +1482,10 @@ def _settle_requests(model: AppModel) -> None:
     for call in model.calls:
         if call.path and call.base.startswith("${"):
             asked.setdefault(call.base, (set(), set()))[0 if answered(call) else 1].add(call.key)
-    here = {base for base, (known, others) in asked.items() if len(known) > max(1, len(others))}
+    here = {base for base, (known, others) in asked.items() if base != _NO_BASE_SHOWN and len(known) > max(1, len(others))}
+
+    # Next.js answers on its own address. What a page asks at http://localhost:8000 is another server, and no route of it was read.
+    beside = bool(model.routes) and all(js_frameworks.next_address(r.file) for r in model.routes)
 
     for call in model.calls:
         end = _GOES_ON.search(call.path.split("?", 1)[0])
@@ -1107,7 +1497,7 @@ def _settle_requests(model: AppModel) -> None:
         begins = _bare(_parts(call.path + ("/{}" if call.goes_on else "")))[:1]
         if call.method == "GET" and re.split(r"[?#]", call.path)[0] in model.public_files:
             continue
-        elsewhere = call.elsewhere and call.base not in here
+        elsewhere = (call.elsewhere or beside and re.match(r"https?://[^/]+:(?!3000(?!\d))\d+", call.raw) is not None) and call.base not in here
         known = call.method and not elsewhere and begins != ("{}",) and not may_be(call)      # {}: no word of it is known
         if not call.path or known or answered(call):
             calls.append(call)
@@ -1477,6 +1867,7 @@ def prisma_tables(sources: Iterable[Tuple[str, str]]) -> List[Table]:
 def _attach_handler_data(model: AppModel, trees: List[Tuple[str, ast.AST]], dependencies: Dict[str, str]) -> None:
     """Follow each Python handler into the code it calls and record its data access."""
     index = data_access.index_functions(trees)
+    known = python_checks(trees, dependencies, index)
     models, simple = shapes.pydantic_models(trees), shapes.simple_types(trees)
     aliases = shapes.type_aliases(trees)
     by_place = {}
@@ -1489,7 +1880,20 @@ def _attach_handler_data(model: AppModel, trees: List[Tuple[str, ast.AST]], depe
         if node is not None:
             route.data = data_access.handler_data(node, route.file, index)
             route.shape = shapes.handler_shape(node, route.path, models, aliases, simple)
-            _without_idle_checks(route, node, index, dependencies)
+            _judge_python_route(route, node, known)
+    _before_all(model, trees, known)
+
+
+# Where a view is made, and a table in the code of a migration. Their columns are not read.
+_MADE = re.compile(
+    r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:GLOBAL|LOCAL|TEMP|TEMPORARY|UNLOGGED|MATERIALIZED|RECURSIVE|VIRTUAL|FOREIGN|EXTERNAL)\s+){0,3}(?:TABLE|VIEW)\s+"
+    r"(?:IF\s+NOT\s+EXISTS\s+)?(?:[\"`\[]?\w+[\"`\]]?\s*\.\s*)?[\"`\[]?(\w+)"
+    r"|\b(?:create_table|createTable|createTableIfNotExists|create_view|createView|createMaterializedView|pgView|mysqlView|sqliteView|pgMaterializedView|CreateModel)"
+    r"\(\s*(?:new\s+Table\(\s*\{\s*)?(?:name\s*[:=]\s*)?['\"](\w+)['\"]", re.IGNORECASE)
+
+
+def _made_in(source: str) -> Set[str]:
+    return {(a or b).lower() for a, b in _MADE.findall(source)}
 
 
 def build_model(root_path: str) -> AppModel:
@@ -1501,7 +1905,9 @@ def build_model(root_path: str) -> AppModel:
     sources: List[Tuple[str, str]] = []
     for path, rel, source in _files(root, (".py",), model, lambda r: not _left_out(r)):
         if _left_out(path.relative_to(root)):
+            model.also_there |= _made_in(source) if re.search(r"(?:^|/)(?:migrations|alembic)/", rel) else set()
             continue
+        model.also_there |= _made_in(source)
         try:
             tree = parse_python(source)
         except (SyntaxError, ValueError, RecursionError, MemoryError):   # ValueError: a null byte, before 3.12
@@ -1521,7 +1927,7 @@ def build_model(root_path: str) -> AppModel:
                     table.line += node.lineno - 1
                     model.tables.append(table)
     model.tables += sqlmodel_tables(trees)
-    prefixes = apply_router_prefixes(model.routes, trees)
+    prefixes, in_libraries, library_files = apply_router_prefixes(model.routes, trees)
     for rel, tree in trees:
         paths = [path for _, _, path in _route_decorators(tree)]
         hidden_routes += [rel for path in paths if _const(path) is None]
@@ -1535,7 +1941,8 @@ def build_model(root_path: str) -> AppModel:
     modules = js_frameworks.Modules((rel, source) for path, rel, source in js_files if not _js_test(path.relative_to(root)))
     js_index = js_data_access.index_functions(list(modules.sources.items()))
     clients, ways = js_clients(modules), js_frameworks.ways(modules)
-    routers = js_frameworks.Routers(modules, _is_guard, js_index)
+    checks = js_access.Checks(modules, js_index, _is_guard)
+    routers = js_frameworks.Routers(modules, checks)
     for file, way in ways.items():                          # api.get('/orders') of an object of the application
         clients[file].update({name: Client(base, not takes_body) for name, (base, takes_body) in way.objects.items() if name not in clients[file]})
     for path, rel, source in js_files:
@@ -1546,17 +1953,39 @@ def build_model(root_path: str) -> AppModel:
         if _js_test(path.relative_to(root)):
             continue
         model.names_read.append(rel)
-        model.routes += js_routes(source, rel, clients[rel], routers.made[rel]) + next_routes(rel, modules)
+        model.also_there |= _made_in(source)
+        model.routes += js_routes(source, rel, routers.no_routers(rel).union(clients[rel]), routers.routers_in(rel)) + next_routes(rel, modules)
         model.calls += js_calls(source, rel, clients[rel], ways[rel])
-        gate = js_frameworks.gate_of(rel, source, js_index)
+        gate = js_access.gate_of(rel, source, js_index)
         model.gates += [gate] if gate else []
         actions = js_frameworks.server_actions(source)
         if actions:
             model.server_actions[rel] = actions
         hidden_routes += [rel] * _js_hidden_routes(source)
         written.update((rel, text) for text in js_data_access.statements(source))
+    model.not_read = _not_read(root, [*sources, *modules.sources.items()],
+                               only_next=bool(model.routes) and all(js_frameworks.next_address(r.file) for r in model.routes))
     _place_js_routes(model, routers)
-    model.libraries = routers.libraries()
+    hidden_routes += routers.unseen
+    _without_hono(model, modules, routers)
+    model.pages = {normalize_path(address): file for address, file in js_frameworks.pages(modules.sources).items()}
+    model.libraries = {**in_libraries, **js_frameworks.sent_on(modules), **routers.libraries()}
+    model.not_read = sorted({*model.not_read, *library_files})
+    for front, who in js_frameworks.proxied(modules).items():
+        if any((r.path + "/").startswith(front.rstrip("/") + "/") for r in model.routes):
+            continue                                                # a proxy to the backend that is read here
+        through = [call for call in model.calls if (call.path + "/").startswith(front.rstrip("/") + "/") and not call.elsewhere]
+        behind = [call.path[len(front.rstrip("/")):] or "/" for call in through]
+        known_routes = _Known(r.key for r in model.routes)
+        if any((call.method or "GET", normalize_path(path)) in known_routes for call, path in zip(through, behind)):
+            for call, path in zip(through, behind):
+                call.path = path                                    # /backend/orders is /orders behind the proxy
+        else:
+            model.libraries.setdefault(front, who)
+    for front in js_frameworks.base_paths(modules):                 # /shop/api/orders is app/api/orders under basePath: '/shop'
+        for call in model.calls:
+            if (call.path + "/").startswith(front + "/") and not call.elsewhere:
+                call.path = call.path[len(front):] or "/"
     _for_every_method(model)
     _settle_requests(model)
     seen: Dict[str, List[str]] = {}                  # file → the texts whose use is known: a route, or a request with its method
@@ -1567,11 +1996,7 @@ def build_model(root_path: str) -> AppModel:
     shapes.resolve_body_types([c.shape for c in model.calls if c.shape], types)
     for route in model.routes:
         if route.handler_source:
-            route.data = js_data_access.handler_data(route.handler_source, route.file, route.line, js_index)
-            idle = js_frameworks.idle_checks(route.auth_evidence, route.handler_source, js_index)
-            route.idle_check = next(iter(idle), "")
-            route.auth_evidence = ([name for name in route.auth_evidence if name not in idle]
-                                   or js_frameworks.checks_inside(route.handler_source, js_index, without=idle))
+            _who_checks(route, checks, js_index)
     prisma = [(rel, source) for _, rel, source in _files(root, (".prisma",), model)]
     model.names_read += [rel for rel, _ in prisma]
     model.tables += prisma_tables(prisma)
@@ -1579,6 +2004,7 @@ def build_model(root_path: str) -> AppModel:
     sql_sources = []
     for _, rel, source in _files(root, (".sql",), model):
         model.names_read.append(rel)
+        model.also_there |= _made_in(_without_comments(source))
         if any(rel.startswith(posixpath.join(posixpath.dirname(schema), "migrations", "")) for schema, _ in prisma):
             # The steps that led to schema.prisma. Only a table that is missing there and that the code asks for counts.
             model.tables += [table for table in sql_tables(source, rel) if table.name.lower() in asked_in_sql
@@ -1654,13 +2080,36 @@ def _where(item) -> str:
     return f"{item.file}:{item.line}" if getattr(item, "line", 0) else item.file
 
 
-def _match(key: Tuple[str, str], keys: Set[Tuple[str, str]]) -> bool:
-    """Exact match, or the same route under a common prefix such as /api or /api/v1."""
-    if key in keys:
-        return True
-    method, path = key
-    stripped = _PREFIX.sub("", path)
-    return any(m == method and (p == stripped or _PREFIX.sub("", p) in (path, stripped)) for m, p in keys)
+@functools.lru_cache(maxsize=20_000)
+def _stripped(path: str) -> str:
+    return _PREFIX.sub("", path)
+
+
+def _same(key: Tuple[str, str], other: Tuple[str, str]) -> bool:
+    """One route, also under a common prefix such as /api or /api/v1."""
+    return key == other or key[0] == other[0] and (other[1] == _stripped(key[1]) or _stripped(other[1]) in (key[1], _stripped(key[1])))
+
+
+def _match(key: Tuple[str, str], keys: Iterable[Tuple[str, str]]) -> bool:
+    return any(_same(key, other) for other in keys)
+
+
+class _Known:
+    """What `_same` finds among many routes or requests, without asking each one of them."""
+
+    def __init__(self, keys: Iterable[Tuple[str, str]]):
+        self._whole: Dict[Tuple[str, str], int] = {}
+        self._short: Dict[Tuple[str, str], int] = {}
+        for i, key in enumerate(keys):
+            self._whole.setdefault(key, i)
+            self._short.setdefault((key[0], _stripped(key[1])), i)
+
+    def first(self, key: Tuple[str, str]) -> Optional[int]:
+        short = (key[0], _stripped(key[1]))
+        return min((i for i in (self._whole.get(key), self._whole.get(short), self._short.get(key), self._short.get(short)) if i is not None), default=None)
+
+    def __contains__(self, key: object) -> bool:
+        return self.first(key) is not None                                     # type: ignore[arg-type]
 
 
 def _ends_like(whole: Tuple[str, ...], end: Tuple[str, ...]) -> bool:
@@ -1682,6 +2131,12 @@ def _filled_by(key: Tuple[str, str], routes: Iterable[Route]) -> Tuple[Optional[
     return next(((route, values) for route in routes for values in [_values_in(key, route)] if values), (None, []))
 
 
+def answers_one(key: Tuple[str, str], route: Route) -> bool:
+    """Whether a route answers an address in which a number or an id is written out: GET /orders/7 goes to /orders/{id}."""
+    values = _values_in(key, route)
+    return takes_it(key, route) or bool(values) and all(re.fullmatch(r"\d+|[0-9a-fA-F-]{24,36}", value) for value in values)
+
+
 def takes_it(key: Tuple[str, str], route: Route) -> bool:
     """Whether this route answers every address of its kind, and this is one: /api/auth/session goes to /api/auth/[...nextauth]."""
     fixed, asked = _parts(route.path)[:-1], _parts(key[1])
@@ -1691,18 +2146,26 @@ def takes_it(key: Tuple[str, str], route: Route) -> bool:
 
 def may_take_it(key: Tuple[str, str], routes: Iterable[Route]) -> Optional[Route]:
     """A route that may answer this address: it ends the same way, and nobody can see what stands in front of it."""
-    found = [r for r in routes if r.front_unknown and r.method == key[0] and _ends_like(_parts(key[1]), _parts(r.path))]
+    found = [r for r in routes if r.front_unknown and r.method == key[0] and _ends_like(_parts(key[1]), _parts(r.path))
+             and (not r.not_mounted or _shares_a_word(_parts(key[1]), r))]
     return max(found, key=lambda r: len(_parts(r.path)), default=None)
 
 
-# Routes that exist to be called before sign-in. No access check is expected on them.
-PUBLIC_BY_NATURE = re.compile(
-    r"log-?in|sign-?in|sign-?up|register|access[-_]token|refresh[-_]token|oauth|sso|log-?out|sign-?out|"
-    r"/auth/\{\w+\.\.\.\}|(^|/)public(/|$)|"
-    r"password[-_]?(recovery|reset)|(reset|forgot|recover)[-_]?password|verify[-_]?email|confirm[-_]?email|"
-    r"webhook|callback", re.IGNORECASE)
-# Addresses that another service sends the browser to, with a GET.
-SIGN_IN_FLOW = re.compile(PUBLIC_BY_NATURE.pattern + r"|(^|/)auth(/|$)", re.IGNORECASE)
+def _shares_a_word(asked: Tuple[str, ...], route: Route) -> bool:
+    """Whether an address and a forgotten route have a word in common, in the address of the route, its router or its file:
+    /api/orders/7 and /:id in routes/orders.js. Else `/` and `/:id` of it would fit every address there is."""
+    own = [part for part in _parts(route.path) if part != "{}"]
+    if own:
+        return own[-1] in asked or any(part in asked for part in own)
+    words = re.findall(r"[a-z]{3,}", re.sub(r"(?<=[a-z])(?=[A-Z])", " ", f"{route.file} {route.router}").lower())
+    return any(word.rstrip("s") == part.rstrip("s") for part in asked for word in words if word not in ("api", "router", "routes", "route"))
+
+
+# Words of routes that exist to be called before sign-in. No access check is expected on them.
+_BEFORE_SIGN_IN = re.compile(
+    r"(?<![a-z])(?:log[-_ ]?(?:in|out|off)|sign[-_ ]?(?:in|up|out|on)|regist(?:er|ration)|access[-_ ]?token|refresh(?:[-_ ]?token)?|oauth2?|sso|"
+    r"password[-_ ]?(?:recovery|reset)|(?:reset|forgot|forgotten|recover|lost)[-_ ]?password|(?:verify|confirm)[-_ ]?email|email[-_ ]?verification|"
+    r"magic[-_ ]?link|callback)(?![a-z])(?![-_ ]?(?:logs?|attempts?|clients?|apps?|applications?|history|events?|records?|reports?|stats|settings)\b)|/auth/\{\w+\.\.\.\}", re.IGNORECASE)
 # Routes a frontend is not expected to call.
 OPERATIONAL = re.compile(r"^/$|^/(health|healthz|ready|readyz|live|livez|metrics|ping|status|docs|openapi\.json)$")
 # A column that says whose row this is.
@@ -1717,6 +2180,67 @@ LOG_LIKE = re.compile(r"log|audit|event|metric|stat|view|visit|session|token|cac
 
 
 _ADDRESSES_ONE_ROW = re.compile(r"\{\}(/(edit|update|delete|remove|destroy|patch))?$", re.IGNORECASE)
+
+
+def _in_words(name: str) -> str:
+    """handleSignIn as handle Sign In."""
+    return re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", name)
+
+
+def open_by_design(route: Route) -> bool:
+    """Whether a route is there for callers who are not signed in: sign-in itself, what another service calls, and what is
+    called public. /lessons is no sso, and /cash-registers no register. Who changes a webhook or a public page has to sign in."""
+    if route.method == "POST" and re.search(r"(?<![a-z])webhooks?(?![a-z])", _in_words(route.path), re.IGNORECASE):
+        return True
+    if route.method in ("GET", "POST") and re.search(r"(^|/)public(/|$)", route.path, re.IGNORECASE):
+        return True
+    return bool(_BEFORE_SIGN_IN.search(_in_words(route.path)) or _BEFORE_SIGN_IN.search(_in_words(route.handler))
+                or route.named and _BEFORE_SIGN_IN.fullmatch(_in_words(route.named.rpartition(".")[2])))
+
+
+def sign_in_flow(route: Route) -> bool:
+    """Whether another service sends the browser to this address with a GET, in the course of a sign-in."""
+    return open_by_design(route) or re.search(r"(^|/)auth(/|$)|webhook", route.path, re.IGNORECASE) is not None
+
+
+def how_sure(model: AppModel, route: Route) -> Tuple[str, str]:
+    """How sure the source makes it that nobody checks the caller of a route without evidence, as the group of a finding, and
+    what to say about it. It is a fact only when all that a request passes on its way was found and read."""
+    gate = next((g for g in model.gates if js_frameworks.next_address(route.file) and g.sees(route.file, route.path)), None)
+    if route.in_library:
+        return "unclear", "A library answers it, and the code of that library is not in this source."
+    if gate:
+        return "unclear", (f"`{gate.file}` sees this request first and looks at who is calling. Check that it turns away callers who are not "
+                           "signed in, also at this address.")
+    if route.idle_check:
+        return "likely", (f"`{route.idle_check}` stands in front of it, but " + (route.idle_why or (
+            "it lets callers through who are not signed in, and this route does not look at what it found out")) + ".")
+    unknown = route.perhaps or (model.before_all if route.file.endswith(".py") else "") or (
+        "what stands at the place where its router is mounted, which was not found," if route.front_unknown else "")
+    if unknown:
+        return "likely", (f"Nothing on this route looks like an access check. {unknown[:1].upper()}{unknown[1:]} may be one, and this audit "
+                          "cannot tell.")
+    return "wrong_now", "No dependency, decorator or middleware on this route looks like an access check."
+
+
+def who_may_answer(model: AppModel, key: Tuple[str, str]) -> str:
+    """What may answer a request for which no route was found, or "" when nothing in this source can."""
+    library = next((address for address in sorted(model.libraries) if (key[1] + "/").startswith(normalize_path(address).rstrip("/") + "/")), None)
+    if library:
+        return f"{model.libraries[library]} answers requests to {library}."
+    route = may_take_it(key, model.routes)
+    if route:
+        return (f"`{route.method} {route.path}` in `{_where(route)}` may answer it, but this audit did not find where the router of that "
+                "route is mounted.")
+    filled, values = _filled_by(key, model.routes)
+    if filled:
+        return f"`{filled.method} {filled.path}` in `{_where(filled)}` answers it, with `{values[0]}` in the place of a value."
+    not_shown = sorted(set((model.unreadable or {}).get("routes", [])))
+    if not_shown:
+        return f"Some routes do not say their address where they stand: {', '.join(named(not_shown))}. One of them may answer it."
+    if model.not_read:
+        return f"Something else answers requests here too, and this audit cannot read where: {', '.join(named(model.not_read, 3))}."
+    return ""
 
 
 def rests_on(route: Route, access: Optional[data_access.DataAccess] = None) -> List[str]:
@@ -1759,8 +2283,10 @@ def ownership_gap(route: Route, all_tables: List[Table]):
         keys = [c.name for c in table.columns if c.primary_key]
         owners = [c.name for c in table.columns if OWNER_COLUMN.match(c.name) and keys != [c.name]]
         # post.author_id and post.author.id both look at the owner: the relation's name counts too.
-        stems = {re.sub(r"_?id$", "", o, flags=re.IGNORECASE).lower() for o in owners} - {"", "user"}
-        if owners and not any(o.lower() in mentioned for o in owners) and not (stems & mentioned):
+        stems = {re.sub(r"_?id$", "", o, flags=re.IGNORECASE).lower() for o in owners} - {""}
+        # `user` alone may be anybody: if user is None. As a part of what a row is asked for it is the owner: where: { id, user: { id: me } }
+        related = stems & {name.lower() for name in access.filters}
+        if owners and not any(o.lower() in mentioned for o in owners) and not ((stems - {"user"}) & mentioned) and not related:
             return table, owners[0], access
     return None
 
@@ -1770,10 +2296,15 @@ def ownership_title(route: Route, table: Table, access) -> str:
     return f"{route.method} {route.path} {verb} `{table.name}` without checking who owns the row"
 
 
+# Tables of the database itself, of the platform it runs on, and of the tools that change it.
+_NOT_OF_THE_APP = re.compile(r"\w+\.\w|pg_|sqlite_|dual$|_*\w*migrations?$|alembic_version$|flyway_schema_history$|typeorm_metadata$", re.IGNORECASE)
+
+
 def _audit_data_access(model: AppModel, add) -> None:
     """Checks that need to know what a handler reads and writes."""
     followed = [r for r in model.routes if r.data is not None]
     tables = {t.name.lower(): t for t in model.tables}
+    at_one_place = Counter((route.file, route.line) for route in model.routes)
     touched: Set[str] = set()
     reported: Dict[Tuple[str, str, int], Finding] = {}
 
@@ -1799,6 +2330,9 @@ def _audit_data_access(model: AppModel, add) -> None:
                      "This is safe only if every piece is fixed text; a person should confirm.", access)
             if not model.tables or not access.sql:
                 continue
+            if table is None and (access.table.lower() in model.also_there or _NOT_OF_THE_APP.match(access.table)
+                                  or access.table[0] == "_" and any(t.file.endswith(".prisma") for t in model.tables)):
+                continue                               # Prisma makes _OrderToTag for a relation of many to many
             if table is None:
                 once("wrong_now", f"The code uses table `{access.table}`, which the database does not define",
                      f"Reached from {name}. The statement will fail when it runs, unless the table is "
@@ -1814,9 +2348,9 @@ def _audit_data_access(model: AppModel, add) -> None:
 
         # A read that also writes.
         # A handler that also serves POST usually writes only on the POST branch.
-        shares_handler = any(o is not route and o.file == route.file and o.line == route.line for o in model.routes)
+        shares_handler = at_one_place[route.file, route.line] > 1
         # A sign-in through another service comes back with a GET.
-        if route.method == "GET" and not shares_handler and not SIGN_IN_FLOW.search(route.path):
+        if route.method == "GET" and not shares_handler and not sign_in_flow(route):
             for access in route.data.accesses:
                 if access.kind == "write" and not LOG_LIKE.search(access.table):
                     add("likely", f"{name} changes `{access.table}`",
@@ -1850,21 +2384,24 @@ MANY_UNCALLED = "backend routes are not called by any frontend request this audi
 
 def uncalled_routes(model: AppModel) -> List[Route]:
     """The backend routes that no frontend request asks for, as far as the audit could read them."""
-    asked = {(m, c.key[1]) for c in model.calls if c.path for m in ([c.method] if c.method else _ALL_METHODS)}
-    return [r for r in model.routes if not _match(r.key, asked) and not OPERATIONAL.match(normalize_path(r.path))
+    asked: Dict[str, Set[Tuple[str, str]]] = {}                # by the method, for large applications
+    for call in model.calls:
+        for method in ([call.method] if call.method else _ALL_METHODS) if call.path else ():
+            asked.setdefault(method, set()).add((method, call.key[1]))
+    known = _Known(key for keys in asked.values() for key in keys)
+    return [r for r in model.routes for keys in [asked.get(r.method, set())]
+            if r.key not in known and not OPERATIONAL.match(normalize_path(r.path))
             and not r.takes_the_rest                         # called by the library it belongs to
-            and not any(_values_in(key, r) for key in asked)
-            and not (r.front_unknown and any(m == r.method and _ends_like(_parts(p), _parts(r.path)) for m, p in asked))]
-
-
-def _find(key: Tuple[str, str], routes: List[Route]) -> Optional[Route]:
-    return next((r for r in routes if _match(key, {r.key})), None)
+            and not any(_values_in(key, r) for key in keys)
+            and not (r.front_unknown and any(_ends_like(_parts(p), _parts(r.path)) for _, p in keys))]
 
 
 def _audit_shapes(model: AppModel, add) -> None:
     """Request bodies, query parameters and responses, compared between the layers."""
+    known = _Known(route.key for route in model.routes)
     for op in model.spec_operations:
-        route = _find(op.key, model.routes)
+        at = known.first(op.key)
+        route = None if at is None else model.routes[at]
         if route is not None and route.shape is not None and op.shape is not None:
             name = f"{route.method} {route.path}"
             for f in shapes.compare_spec_to_backend(name, op.shape, route.shape, _where(route)):
@@ -1873,7 +2410,8 @@ def _audit_shapes(model: AppModel, add) -> None:
     for call in model.calls:
         if not call.path or call.shape is None:
             continue
-        route = _find(call.key, model.routes)
+        at = known.first(call.key)
+        route = None if at is None else model.routes[at]
         if route is None or route.shape is None:
             continue
         name = f"{route.method} {route.path}"
@@ -1910,8 +2448,11 @@ def audit(model: AppModel, requirements: Optional[list] = None, links: Optional[
         report.findings.append(Finding(group, title, detail, where, check, method, path, relies_on=list(relies_on)))
         return report.findings[-1]
 
-    route_keys = {r.key for r in model.routes}
-    spec_keys = {o.key for o in model.spec_operations}
+    by_key: Dict[Tuple[str, str], List[Route]] = {}
+    for route in model.routes:
+        by_key.setdefault(route.key, []).append(route)
+    route_keys = set(by_key)
+    known_routes, spec_keys = _Known(route_keys), _Known(o.key for o in model.spec_operations)
 
     # Frontend against backend.
     if model.routes and model.calls:
@@ -1934,11 +2475,11 @@ def audit(model: AppModel, requirements: Optional[list] = None, links: Optional[
             if call.key in seen:
                 continue
             seen.add(call.key)
-            answering = [r for r in model.routes if r.key == call.key]
+            answering = by_key.get(call.key, [])
             if answering and all(r.not_mounted for r in answering):
                 not_mounted(call, answering[0])
                 continue
-            if call.method and not _match(call.key, route_keys) and not any(takes_it(call.key, r) for r in model.routes) \
+            if call.method and call.key not in known_routes and not any(takes_it(call.key, r) for r in model.routes) \
                     and not any((call.key[1] + "/").startswith(normalize_path(address).rstrip("/") + "/") for address in model.libraries):
                 filled, values = _filled_by(call.key, model.routes)
                 if filled:
@@ -1959,23 +2500,49 @@ def audit(model: AppModel, requirements: Optional[list] = None, links: Optional[
                         "audit did not find where the router of that route is mounted.", _where(call),
                         relies_on=[f"call {call.method} {_show(call.path)}"])
                     continue
+                not_shown = sorted(set((model.unreadable or {}).get("routes", [])))
+                if not_shown:
+                    add("unclear", f"The source does not show which route answers {call.method} {_show(call.path)}",
+                        f"The frontend calls it. Some routes do not say their address where they stand: {', '.join(named(not_shown))}. One of "
+                        "them may answer it.", _where(call), relies_on=[f"call {call.method} {_show(call.path)}"])
+                    continue
+                page = model.pages.get(call.key[1]) if call.method == "GET" else None
+                if page == "":
+                    continue                                       # /sitemap.xml is made by app/sitemap.ts
+                if page:
+                    add("likely", f"The frontend calls GET {_show(call.path)}, which is a page and no route for data",
+                        f"`{page}` answers it with a page to look at. If the code expects data, this request does not give it.",
+                        _where(call), relies_on=[f"call {call.method} {_show(call.path)}"])
+                    continue
                 other = sorted(m for m, p in route_keys if _match((m, call.key[1]), {(m, p)}))
                 hint = f" The backend defines {', '.join(other)} for that path." if other else ""
-                add("wrong_now", f"The frontend calls {call.method} {_show(call.path)}, which no backend route defines",
-                    "A user action that makes this request will fail." + hint, _where(call),
+                beside = f" Something else answers requests here too, and this audit cannot read where: {', '.join(named(model.not_read, 3))}." \
+                    if model.not_read and not other else ""
+                add("likely" if beside else "wrong_now", f"The frontend calls {call.method} {_show(call.path)}, which no backend route defines",
+                    ("If nothing else answers it, a user action that makes this request will fail." if beside else
+                     "A user action that makes this request will fail.") + hint + beside, _where(call),
                     check="exists", method=call.method, path=_show(call.path),
                     relies_on=[f"call {call.method} {_show(call.path)}"])
 
     # Spec against backend.
     if model.spec_operations and model.routes:
+        described = {op.file for op in model.spec_operations if op.key in known_routes or any(takes_it(op.key, r) for r in model.routes)}
+        for file in sorted({op.file for op in model.spec_operations} - described):
+            add("unclear", f"No route of this source is in the API spec `{file}`",
+                "It may describe another backend, as a spec does that is only kept to make types from. So it was not compared.", file)
         for op in model.spec_operations:
-            if not _match(op.key, route_keys) and not any(takes_it(op.key, r) for r in model.routes) \
-                    and not may_take_it(op.key, model.routes):
+            if op.file not in described or op.key in known_routes or any(takes_it(op.key, r) for r in model.routes):
+                continue
+            other = who_may_answer(model, op.key)
+            if other:
+                add("unclear", f"The source does not show which route answers {op.method} {op.path}", f"The API spec documents it. {other}",
+                    op.file, relies_on=[f"operation {op.method} {op.path}"])
+            else:
                 add("wrong_now", f"The API spec documents {op.method} {op.path}, which the backend does not implement",
                     "Anyone building against the spec will call something that is not there.", op.file,
                     check="exists", method=op.method, path=op.path, relies_on=[f"operation {op.method} {op.path}"])
-        for route in model.routes:
-            if not _match(route.key, spec_keys) and not route.takes_the_rest and not route.front_unknown:
+        for route in model.routes if described else []:
+            if route.key not in spec_keys and not route.takes_the_rest and not route.front_unknown:
                 add("likely", f"{route.method} {route.path} is not in the API spec",
                     "An undocumented route is easy to change or break without anyone noticing.", _where(route),
                     relies_on=rests_on(route))
@@ -1985,23 +2552,21 @@ def audit(model: AppModel, requirements: Optional[list] = None, links: Optional[
     behind: List[Route] = []      # a file that sees every request first may check them
     for route in model.routes:
         if route.method in MUTATING and not route.auth_evidence and not route.in_library:
-            if PUBLIC_BY_NATURE.search(route.path) or PUBLIC_BY_NATURE.search(route.handler):
+            if open_by_design(route):
                 public.append(f"{route.method} {route.path}")
                 continue
             if js_frameworks.next_address(route.file) and any(gate.sees(route.file, route.path) for gate in model.gates):
                 behind.append(route)
                 continue
+            group, why = how_sure(model, route)
             documented = [o for o in model.spec_operations if o.key == route.key and o.auth_evidence]
             if documented:
-                add("wrong_now", f"The spec says {route.method} {route.path} needs authentication, but the code shows no check",
-                    "No dependency, decorator or middleware on this route looks like an access check.", _where(route),
+                add(group, f"The spec says {route.method} {route.path} needs authentication, but the code shows no check",
+                    why, _where(route),
                     check="refuses_anonymous", method=route.method, path=route.path, relies_on=rests_on(route))
             else:
                 add("likely", f"{route.method} {route.path} changes data and shows no access check",
-                    f"`{route.idle_check}` stands in front of it, but it lets callers through who are not signed in, and "
-                    "this route does not look at what it found out." if route.idle_check else
-                    "No dependency, decorator or middleware on this route looks like an access check. "
-                    "It may be applied somewhere this audit cannot see, such as a global middleware.",
+                    why + (" It may be applied somewhere this audit cannot see, such as a gateway." if group == "wrong_now" else ""),
                     _where(route), check="refuses_anonymous", method=route.method, path=route.path,
                     relies_on=rests_on(route))
 
@@ -2060,13 +2625,13 @@ def audit(model: AppModel, requirements: Optional[list] = None, links: Optional[
         "Handler logic beyond data access: for Python handlers this audit follows the code to the "
         "SQL and ORM calls it makes; it does not check conditions, validation or what is returned.",
         "Queries assembled across several variables or by a query builder. JavaScript and TypeScript "
-        "backends are read as text: Prisma calls and SQL strings are found, column names are not checked.",
+        "backends are read as text: Prisma calls and SQL strings are found, and the names in a Prisma call are not compared with the schema.",
         "Request and response shapes that the source does not state: bodies passed as a variable, "
         "handlers other than FastAPI with Pydantic models, field types, and what the frontend reads "
         "from a response.",
         "The running application: nothing was started, called or queried.",
         "Requirements: none were given. Pass --requirements to check the code against them.",
-        "Access checks applied by a gateway, by a global middleware in Python, or in languages other than Python and JavaScript/TypeScript.",
+        "Access checks applied by a gateway or another server in front of this one, or in languages other than Python and JavaScript/TypeScript.",
         "Frontend requests made in a way other than fetch, axios, ky, or a function of this project around one of them.",
     ]
     for file, count in sorted(model.server_actions.items()):
@@ -2138,10 +2703,9 @@ def render_markdown(report: AuditReport) -> str:
     lines = ["# Application audit", ""]
     if m.unread():
         lines += ["**Not fully read, so this is not a pass.** A fault in these would not show:", ""]
-        lines += [f"- {line}" for line in named(m.unread())] + [""]
-    elif not m.routes:
-        lines += ["**No backend route was found, so the layers could not be compared. This is not a pass.** This audit "
-                  "reads the routes of FastAPI, Flask, Express and Next.js.", ""]
+        lines += [f"- {safe(line)}" for line in named(m.unread())] + [""]
+    if m.not_compared():
+        lines += [f"**{NO_ROUTE}. This is not a pass.** This audit reads the routes of FastAPI, Flask, Express, Koa, Hono and Next.js.", ""]
     lines += [
         f"Read {m.files_read} source files under `{Path(m.root).name}`.",
         "",
@@ -2174,7 +2738,8 @@ def render_markdown(report: AuditReport) -> str:
     if report.requirements and report.requirements.rows:
         lines += ["## Requirements", "", "| Requirement | Linked to | Checked | Result |", "|---|---|---|---|"]
         for row in report.requirements.rows:
-            lines.append(f"| {row.id} | {row.linked_to or 'nothing'} | {row.checked or 'nothing'} | {row.result} |")
+            lines.append("| " + " | ".join(safe(cell).replace("|", "\\|") for cell in (
+                row.id, row.linked_to or "nothing", row.checked or "nothing", row.result)) + " |")
         lines.append("")
     if report.policy is not None:
         import permissions
@@ -2184,9 +2749,9 @@ def render_markdown(report: AuditReport) -> str:
         items = report.of(key)
         lines += [f"## {title} ({len(items)})", "", meaning, ""]
         for f in items:
-            lines += [f"- **{f.title}**", f"  {f.detail} `{f.where}`"]
+            lines += [f"- **{safe(f.title)}**", f"  {safe(f.detail)} {safe(f'`{f.where}`')}"]
         if not items:
             lines.append("- None found.")
         lines.append("")
-    lines += ["## Not examined", ""] + [f"- {item}" for item in report.not_examined] + [""]
+    lines += ["## Not examined", ""] + [f"- {safe(item)}" for item in report.not_examined] + [""]
     return "\n".join(lines).rstrip() + "\n"

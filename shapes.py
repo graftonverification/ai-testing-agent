@@ -107,7 +107,7 @@ def _parameter(annotation: Optional[ast.AST], default: Optional[ast.AST],
     return "", None, _inner_names(annotation)
 
 
-def _response_model(annotation: Optional[ast.AST], models: Dict[str, Dict[str, bool]]) -> str:
+def _response_model(annotation: Optional[ast.AST], models: Dict[str, Fields]) -> str:
     """The model a handler answers with, or "" when that is not one model of this project."""
     names = [name for name in _inner_names(annotation) if name not in _WRAPPERS and name != "None"]
     if not names or not all(name in models for name in names):
@@ -126,22 +126,67 @@ def _field_required(value: Optional[ast.AST]) -> bool:
     return False
 
 
-def pydantic_models(trees: Iterable[Tuple[str, ast.AST]]) -> Dict[str, Dict[str, bool]]:
+class Fields(Dict[str, bool]):
+    """The fields of a Pydantic model by the names that a request gives them, and whether it must give them."""
+
+    def __init__(self, *args: object):
+        super().__init__(*args)
+        self.answered: List[str] = list(self)      # the names in a response
+        self.unknown = False                       # the source does not show by what names a request gives them
+
+
+_BY_NAME = ("populate_by_name", "validate_by_name", "allow_population_by_field_name")
+_IN_CAMEL = {"to_camel": lambda name: re.sub(r"_+([a-z\d])", lambda m: m.group(1).upper(), name),
+             "to_pascal": lambda name: "".join(part[:1].upper() + part[1:] for part in name.split("_"))}
+
+
+def _told_about_names(node: ast.ClassDef) -> Dict[str, ast.AST]:
+    """What a model is told for all of its fields: model_config = ConfigDict(alias_generator=to_camel), and class Config of Pydantic 1."""
+    found: Dict[str, ast.AST] = {}
+    for item in node.body:
+        targets = item.targets if isinstance(item, ast.Assign) else [item.target] if isinstance(item, ast.AnnAssign) else []
+        if any(_last(target) == "model_config" for target in targets) and item.value is not None:
+            if isinstance(item.value, ast.Call):
+                found.update({kw.arg or "alias_generator": kw.value for kw in item.value.keywords})
+            elif isinstance(item.value, ast.Dict):
+                found.update({key.value if isinstance(key, ast.Constant) else "alias_generator": value for key, value in zip(item.value.keys, item.value.values)})
+            else:
+                found["alias_generator"] = item.value      # a name that may stand for anything
+        if isinstance(item, ast.ClassDef) and item.name == "Config":
+            found.update({_last(target): part.value for part in item.body if isinstance(part, ast.Assign) for target in part.targets})
+    return found
+
+
+def _alias(item: ast.AnnAssign, kinds: Tuple[str, ...]) -> Tuple[Optional[str], bool]:
+    """(the other name of a field, whether the source shows it): kind: str = Field(alias="type")."""
+    told = {kw.arg: kw.value for part in (item.value, item.annotation) if part is not None for call in ast.walk(part)
+            if isinstance(call, ast.Call) and _last(call.func) == "Field" for kw in call.keywords}
+    given = next((told[kind] for kind in kinds if kind in told), None)
+    if given is None or isinstance(given, ast.Constant) and given.value is None:
+        return None, True
+    return (given.value, True) if isinstance(given, ast.Constant) and isinstance(given.value, str) else (None, False)
+
+
+def pydantic_models(trees: Iterable[Tuple[str, ast.AST]]) -> Dict[str, Fields]:
     """Every Pydantic model in the project: class name → {field: required}."""
     classes: Dict[str, ast.ClassDef] = {}
+    functions: Set[str] = set()
     for _, tree in trees:
         for node in ast.walk(tree):
             if isinstance(node, ast.ClassDef):
                 classes.setdefault(node.name, node)
-    models: Dict[str, Dict[str, bool]] = {}
+            elif isinstance(node, ast.FunctionDef):
+                functions.add(node.name)
+    own: Dict[str, Tuple[Dict[str, ast.AnnAssign], Dict[str, ast.AST]]] = {}      # class → its fields, and what it is told for all
 
-    def resolve(name: str, depth: int = 0) -> Optional[Dict[str, bool]]:
-        if name in models:
-            return models[name]
+    def resolve(name: str, depth: int = 0) -> Optional[Tuple[Dict[str, ast.AnnAssign], Dict[str, ast.AST]]]:
+        if name in own:
+            return own[name]
         node = classes.get(name)
         if node is None or depth > 8:
             return None
-        fields: Dict[str, bool] = {}
+        fields: Dict[str, ast.AnnAssign] = {}
+        told: Dict[str, ast.AST] = {}
         is_model = False
         for base in node.bases:
             base_name = _last(base)
@@ -151,25 +196,45 @@ def pydantic_models(trees: Iterable[Tuple[str, ast.AST]]) -> Dict[str, Dict[str,
                 inherited = resolve(base_name, depth + 1)
                 if inherited is not None:
                     is_model = True
-                    fields.update(inherited)
+                    fields.update(inherited[0])
+                    told.update(inherited[1])
         if not is_model:
             return None
+        told.update(_told_about_names(node))
         for item in node.body:
             if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
                 if item.target.id.startswith("_") or item.target.id == "model_config":
                     continue
                 if "ClassVar" in _inner_names(item.annotation):
                     continue
-                fields[item.target.id] = _field_required(item.value)
-        models[name] = fields
-        return fields
+                fields[item.target.id] = item
+        own[name] = fields, told
+        return own[name]
 
-    for name in list(classes):
-        resolve(name)
-    return models
+    def named(name: str) -> Fields:
+        items, told = own[name]
+        generator = told.get("alias_generator")
+        made = None if generator is None or _last(generator) in functions else _IN_CAMEL.get(_last(generator))
+        either = any(isinstance(told.get(key), ast.Constant) and told[key].value for key in _BY_NAME)
+        found, answered, unknown = Fields(), [], generator is not None and made is None
+        for field_name, item in items.items():
+            sent, shown = _alias(item, ("validation_alias", "alias"))
+            answers, shown_too = _alias(item, ("serialization_alias", "alias"))
+            unknown = unknown or not shown or not shown_too
+            by_rule = made(field_name) if made else field_name
+            sent = sent or by_rule
+            answered.append(answers or by_rule)
+            if sent != field_name and either:
+                found.update({sent: False, field_name: False})            # a request may use this name or that one
+            else:
+                found[sent] = _field_required(item.value)
+        found.answered, found.unknown = answered, unknown
+        return found
+
+    return {name: named(name) for name in classes if resolve(name) is not None}
 
 
-def handler_shape(func: ast.AST, path: str, models: Dict[str, Dict[str, bool]],
+def handler_shape(func: ast.AST, path: str, models: Dict[str, Fields],
                   aliases: Optional[Dict[str, ast.AST]] = None, simple: Iterable[str] = ()) -> Optional[Shape]:
     """The shape a FastAPI handler declares, or None when it is not a FastAPI handler.
 
@@ -182,7 +247,7 @@ def handler_shape(func: ast.AST, path: str, models: Dict[str, Dict[str, bool]],
     if decorator is None:
         return None
     shape = Shape(source=getattr(func, "name", ""))
-    path_params = set(re.findall(r"\{(\w+)[^}]*\}", path))
+    path_params = {a or b for a, b in re.findall(r"\{(\w+)[^}]*\}|<(?:[^<>:]+:)?(\w+)>", path)}      # /orders/<int:id> of Flask too
     args = func.args
     positional = args.posonlyargs + args.args
     defaults: List[Optional[ast.AST]] = [None] * (len(positional) - len(args.defaults)) + list(args.defaults)
@@ -201,10 +266,15 @@ def handler_shape(func: ast.AST, path: str, models: Dict[str, Dict[str, bool]],
         model = next((n for n in names if n in models), None)
         if model is not None and comes_from == "Query":      # its fields are the parameters
             query.update(models[model])
+            if models[model].unknown:
+                shape.hidden.add("query")
             continue
         if model is not None:
             nested = call is not None and any(k.arg == "embed" for k in call.keywords)
-            if shape.body is None and not nested:
+            if models[model].unknown:
+                shape.body_open = True
+                shape.hidden.add("body")
+            elif shape.body is None and not nested:
                 shape.body = dict(models[model])
                 shape.source = model
             else:
@@ -230,8 +300,9 @@ def handler_shape(func: ast.AST, path: str, models: Dict[str, Dict[str, bool]],
         shape.hidden |= {"body", "query"}
     told = [kw.value for kw in decorator.keywords if kw.arg == "response_model"] or [getattr(func, "returns", None)]
     answers = _response_model(told[0], models)
-    if answers:
-        shape.response = sorted(models[answers])
+    by_alias = not any(kw.arg == "response_model_by_alias" for kw in decorator.keywords)
+    if answers and by_alias and not models[answers].unknown:
+        shape.response = sorted(models[answers].answered)
     else:
         shape.hidden.add("response")
     return shape

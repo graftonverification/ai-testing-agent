@@ -122,9 +122,10 @@ nearly everything), so the model is asked one multiple-choice question per requi
 Tried on real code: the sample application, plus two of our own projects (a FastAPI + React
 app and a FastAPI + Next.js app). That run removed three kinds of false alarm: `_id` columns
 that are not references, SQL assembled from fixed pieces (now "unclear", not "likely"), and
-a long list of routes the frontend reaches through a helper (now one finding). In Express and
-Next.js a check in front of many routes is read now. In Python one known false alarm remains: a
-route protected by global middleware is reported as showing no access check.
+a long list of routes the frontend reaches through a helper (now one finding). A check in front of
+many routes is read now, in Python too: `@app.before_request` and `@app.middleware("http")` that
+refuse every stranger count for each route. When such a function looks at the address first, or is a
+class given to `add_middleware`, the finding is "likely" and names it.
 
 Still to do: two small codebases are not enough to know the false-alarm rate. The ownership check looks for the owner column's name
 anywhere in the handler's code, which is evidence, not proof. Queries assembled across
@@ -140,8 +141,12 @@ have a fixed word, or both a value, in the same place. A word where a route take
 from outside whether the route knows that word. `/api/${area}/orders` with
 `GET /api/admin/orders` is a question too.
 
-A body in camelCase that Pydantic renames (`alias_generator=to_camel`) still gives a false
-"wrong now".
+The fields of a Pydantic model are compared by the names that a request gives them (`alias`,
+`alias_generator=to_camel`). If a function of the project makes the names, they are not compared.
+
+Two addresses that differ only in their version, `/v1/orders` and `/v2/orders`, are taken for one,
+because one layer may leave such a word out and another not. So a request for a version that does
+not exist is missed.
 
 In the database, a table that gets a new name with `ALTER TABLE ... RENAME TO` is
 known by its old name.
@@ -291,8 +296,8 @@ The trials run on every change: `python trials/planted_faults.py`, and the `real
 in CI.
 
 JavaScript and TypeScript backends are read as text: routers, route files and helpers in
-`js_frameworks.py`, Prisma calls and SQL strings in `js_data_access.py`. Query builders are not
-read.
+`js_frameworks.py`, who checks the caller in `js_access.py`, Prisma calls and SQL strings in
+`js_data_access.py`. Query builders are not read.
 
 ## One report (built)
 

@@ -2,6 +2,7 @@
 
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -351,13 +352,15 @@ TAKES_ANY = "@app.post('/orders')\ndef create(order: dict, user=Depends(current_
     (ASKS_ONLY.replace("return None", "return ''") + TAKES_ANY, True),
     (ASKS_ONLY + TAKES_ANY.replace("order: dict, user=Depends(current_user)", "order: dict").replace("'/orders'", "'/orders', dependencies=[Depends(current_user)]"), True),
     (ASKS_ONLY + "User = Annotated[Optional[dict], Depends(current_user)]\n" + TAKES_ANY.replace("user=Depends(current_user)", "user: User"), True),
+    # A wrong token fails, and somebody who sends none at all gets through.
+    (ASKS_ONLY.replace("    try:\n        return", "    if token is None:\n        return None\n    return").replace("    except InvalidToken:\n        return None\n", "") + TAKES_ANY, True),
     # The handler stops a stranger itself.
     (ASKS_ONLY + TAKES_ANY.replace("    db.add", "    if not user:\n        raise HTTPException(401)\n    db.add"), False),
     (ASKS_ONLY + TAKES_ANY.replace("**order", "**order, made_by=user.id"), False),
     (ASKS_ONLY + "def save(order, user): ...\n" + TAKES_ANY.replace("db.add(Order(**order))", "save(order, user)"), False),
     # The check refuses, or something that it asks does.
     (ASKS_ONLY.replace("return None", "raise HTTPException(401)") + TAKES_ANY, False),
-    (ASKS_ONLY.replace("    try:\n        return", "    if token is None:\n        return None\n    return").replace("    except InvalidToken:\n        return None\n", "") + TAKES_ANY, False),
+    (ASKS_ONLY.replace("    try:\n        return", "    return").replace("    except InvalidToken:\n        return None\n", "") + TAKES_ANY, False),
     (ASKS_ONLY.replace("request: Request", "request: Request, scheme=Depends(oauth2_scheme)") + TAKES_ANY, False),
     (ASKS_ONLY.replace("request: Request", "request: Request, signed=Depends(signed_in)") + "def signed_in():\n    raise HTTPException(401)\n" + TAKES_ANY, False),
     # Nobody can tell which of the two is meant, or what it does.
@@ -369,3 +372,13 @@ def test_a_check_that_hands_back_nothing_for_a_stranger_is_no_access_check(tmp_p
              if f.title == "POST /orders changes data and shows no access check"]
     assert bool(found) == open_to_all
     assert not found or "`current_user` stands in front of it, but it lets callers through who are not signed in" in found[0].detail
+
+
+def test_an_application_with_thousands_of_routes_is_read_in_seconds(tmp_path):
+    many = range(1500)
+    (tmp_path / "app.py").write_text("".join(f"@app.get('/shop/{i}/orders/{{id}}')\ndef get_{i}(id): ...\n@app.post('/shop/{i}/orders')\ndef add_{i}(): ...\n" for i in many))
+    (tmp_path / "web.js").write_text("".join(f"fetch(`/shop/{i}/orders/${{id}}`);\n" for i in many) + "fetch('/shop/none');\n")
+    began = time.time()
+    report = app_audit.audit(app_audit.build_model(str(tmp_path)))
+    assert time.time() - began < 15
+    assert [f.title for f in report.of("wrong_now")] == ["The frontend calls GET /shop/none, which no backend route defines"]

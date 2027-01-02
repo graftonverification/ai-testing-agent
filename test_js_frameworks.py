@@ -8,6 +8,7 @@ are written for this test, not copied.
 import pytest
 
 import app_audit
+import js_access
 import js_frameworks
 
 
@@ -352,6 +353,12 @@ def test_the_tables_of_a_prisma_schema(audit):
     assert tables["Seat"].keyed and not tables["Customer"].keyed and [c.name for c in tables["Customer"].columns] == ["id", "email"]
 
 
+def test_a_prisma_schema_that_somebody_is_still_writing(audit):
+    """A model without an end is left out, and it takes no other one with it."""
+    tables = {t.name: [c.name for c in t.columns] for t in audit({"prisma/schema.prisma": SCHEMA + "\nmodel Draft {\n  id Int @id\n"}).model.tables}
+    assert list(tables) == ["Customer", "orders", "Seat"] and tables["Customer"] == ["id", "email"]
+
+
 def test_a_schema_in_several_files_and_for_two_databases(audit):
     customer, order = SCHEMA[SCHEMA.index("model Customer"):SCHEMA.index("model Order")], SCHEMA[SCHEMA.index("model Order"):SCHEMA.index("model Seat")]
     report = audit({"prisma/schema/customer.prisma": customer, "prisma/schema/order.prisma": order, "prisma/sqlite/schema.prisma": SCHEMA})
@@ -452,8 +459,56 @@ def test_an_object_with_a_get_of_its_own_sends_requests(audit, made):
 
 def test_requests_in_the_tests_of_an_application_are_not_its_frontend(audit):
     report = audit({"server/app.js": ROUTES, "tests/e2e/helpers.ts": "await fetch('/api/nothing');\n", "cypress/support/login.ts": "await fetch('/api/nothing');\n",
-                    "src/orders.cy.ts": "await fetch('/api/nothing');\n", "web/orders.js": "fetch('/api/orders');\n"})
+                    "src/orders.cy.ts": "await fetch('/api/nothing');\n", "web/mocks/handlers.js": "fetch('/api/nothing');\n", "web/orders.js": "fetch('/api/orders');\n"})
     assert [c.path for c in report.model.calls] == ["/api/orders"] and report.ok
+
+
+# ── Ways to declare and to mount routes ───────────────────────────────────────
+
+EXPRESS = "const express = require('express');\nconst app = express();\n"
+USERS = "const { Router } = require('express');\nconst users = Router();\nusers.get('/', every);\nusers.get('/:id', one);\nmodule.exports = users;\n"
+
+
+@pytest.mark.parametrize("files, addresses", [
+    # A router that is given away without a name.
+    ({"app.js": EXPRESS + "app.use('/orders', require('./orders'));\n", "orders.js": "import { Router } from 'express';\nexport default Router()\n  .get('/', list)\n  .post('/', add);\n"},
+     ["GET /orders", "POST /orders"]),
+    ({"app.js": EXPRESS + "app.use('/orders', require('./orders'));\n", "orders.js": "module.exports = require('express').Router().get('/open', list);\n"}, ["GET /orders/open"]),
+    # A list of routers.
+    ({"app.js": EXPRESS + "const { all } = require('./routes');\napp.use('/shop', all);\n", "routes/index.js": "import users from './users';\nexport const all = [users];\n", "routes/users.js": USERS},
+     ["GET /shop", "GET /shop/:id"]),
+    # The application is given to another file.
+    ({"app.js": EXPRESS + "require('./orders')(app);\n", "orders.js": "module.exports = (shop) => {\n  shop.get('/orders', list);\n};\n"}, ["GET /orders"]),
+    # Hono: several methods, and several addresses.
+    ({"app.ts": "import { Hono } from 'hono';\nconst app = new Hono();\napp.on(['GET', 'POST'], '/orders', list);\napp.on('DELETE', ['/orders/:id', '/old/:id'], drop);\n"
+                "app.on('error', (error) => report(error, '/x'));\n"}, ["DELETE /old/:id", "DELETE /orders/:id", "GET /orders", "POST /orders"]),
+    # Next.js with names of its own for pages.
+    ({"next.config.js": "module.exports = { pageExtensions: ['page.tsx', 'api.ts'] };\n", "pages/api/orders.api.ts": "export default function handler(req, res) { res.json([]); }\n",
+      "pages/api/helpers.ts": "export default function helper(req, res) { res.json([]); }\n"}, ["GET /api/orders"])])
+def test_the_addresses_of_routes(audit, files, addresses):
+    assert _addresses(audit({**files, "web/a.js": "fetch('/nowhere');\n"})) == addresses
+
+
+@pytest.mark.parametrize("files, asked, group", [
+    ({"server/api/orders.get.ts": "export default defineEventHandler(async () => []);\n"}, "/api/orders", "likely"),             # Nuxt
+    ({"src/routes/api/orders/+server.ts": "export const GET = async () => new Response('[]');\n"}, "/api/orders", "likely"),     # SvelteKit
+    ({"app/orders/page.tsx": "export default function Orders() { return null; }\n"}, "/orders", "likely"),                       # a page, and no data
+    ({"app/orders/page.tsx": "export default function Orders() { return null; }\n"}, "/orders/7", "wrong_now"),
+    ({"app/sitemap.ts": "export default function sitemap() { return []; }\n"}, "/sitemap.xml", ""),
+    ({}, "/api/orders", "wrong_now")])
+def test_what_else_answers_a_request(audit, files, asked, group):
+    report = audit({"app.js": EXPRESS + "app.get('/health', ok);\n", **files, "web/a.js": f"fetch('{asked}');\n"})
+    found = [f for f in report.findings if f.title.startswith(f"The frontend calls GET {asked}")]
+    assert [f.group for f in found] == ([group] if group else [])
+
+
+@pytest.mark.parametrize("client, call", [
+    ("import { ofetch } from 'ofetch';\nexport const api = ofetch.create({ baseURL: '/rest' });\n", "api('/orders', { method: 'POST', body: order })"),
+    ("export const api = $fetch.create({ baseURL: '/rest' });\n", "api('/orders', { method: 'POST', body: order })"),
+    ("export const api = 1;\n", "$fetch('/orders', { baseURL: '/rest', method: 'POST', body: order })")])
+def test_a_client_made_of_fetch_puts_its_address_in_front(audit, client, call):
+    report = audit({"app.js": EXPRESS + "app.post('/rest/orders', add);\n", "web/http.ts": client, "web/a.ts": f"import {{ api }} from './http';\nexport const add = (order) => {call};\n"})
+    assert [f"{c.method} {c.path}" for c in report.model.calls] == ["POST /rest/orders"] and not report.of("wrong_now")
 
 
 # ── An application whose backend cannot be read ───────────────────────────────
@@ -467,13 +522,13 @@ def test_without_a_backend_route_nothing_was_compared(audit):
 @pytest.mark.parametrize("name", "verifyToken requireAuth isAdmin hasRole canEdit getServerSession auth stripe.webhooks.constructEvent jwt.verify "
                                  "supabase.auth.getUser authorize session.get checkAccess verifyWebhookSignature validateApiKey withAuth getIdentity".split())
 def test_names_that_ask_who_is_calling(name):
-    assert js_frameworks.asks_who_calls(name)
+    assert js_access.asks_who_calls(name)
 
 
 @pytest.mark.parametrize("name", "getUserById getUsers createSession validateBody validateUser requireEnv getAccessToken jwt.sign checkRateLimit ensureDir author.find "
                                  "fs.access session.save sendVerification stripe.checkout.sessions.create sessionSecret emailIdentity assertSameOrigin canonicalUrl".split())
 def test_names_that_do_not_ask_who_is_calling(name):
-    assert not js_frameworks.asks_who_calls(name)
+    assert not js_access.asks_who_calls(name)
 
 
 def test_a_large_file_takes_no_time():
@@ -492,6 +547,10 @@ ASKS_ONLY = ("function authenticate(req, res, next) {\n  const token = req.heade
              "  if (token) {\n    try { req.user = jwt.verify(token, KEY); } catch (error) { log(error); }\n  }\n  next();\n}\n")
 
 
+ALWAYS_ASKS = ("function authenticate(req, res, next) {\n  const token = req.headers.authorization;\n"
+               "  try { req.user = jwt.verify(token, KEY); } catch (error) { log(error); }\n  next();\n}\n")
+
+
 @pytest.mark.parametrize("guard, handler, open_to_all", [
     (ASKS_ONLY, "async (req, res) => { await save(req.body); res.end(); }", True),
     (ASKS_ONLY, "async (req, res) => { await save(req.body, req.user?.id); res.end(); }", True),
@@ -500,9 +559,15 @@ ASKS_ONLY = ("function authenticate(req, res, next) {\n  const token = req.heade
     (ASKS_ONLY, "async (req, res) => { if (!req.user) throw new NotAllowed(); await save(req.body); }", False),
     (ASKS_ONLY, "async (req, res) => { await save(req.body, req.user.id); res.end(); }", False),        # fails for a stranger
     (ASKS_ONLY, "async (req, res) => { const { user } = req; await save(req.body, user); }", False),
-    (ASKS_ONLY.replace("log(error);", "return res.status(401).end();"), "createOrder", False),
-    (ASKS_ONLY.replace("log(error);", "return next(error);"), "createOrder", False),
-    (ASKS_ONLY.replace("try { ", "").replace(" } catch (error) { log(error); }", ""), "createOrder", False)])     # verify() throws
+    # It turns away a wrong token, and hands on a request without one.
+    (ASKS_ONLY.replace("log(error);", "return res.status(401).end();"), "createOrder", True),
+    (ASKS_ONLY.replace("log(error);", "return next(error);"), "createOrder", True),
+    (ASKS_ONLY.replace("try { ", "").replace(" } catch (error) { log(error); }", ""), "createOrder", True),
+    # It asks every request for a token.
+    (ALWAYS_ASKS.replace("log(error);", "return res.status(401).end();"), "createOrder", False),
+    (ALWAYS_ASKS.replace("log(error);", "return next(error);"), "createOrder", False),
+    (ALWAYS_ASKS.replace("try { ", "").replace(" } catch (error) { log(error); }", ""), "createOrder", False),     # verify() throws
+    (ALWAYS_ASKS, "createOrder", True)])
 def test_a_middleware_that_hands_every_request_on_is_no_access_check(audit, guard, handler, open_to_all):
     report = audit({"server/app.js": "const app = require('express')();\nconst { authenticate } = require('./auth');\n"
                                      "function createOrder(req, res) {\n  save(req.body);\n  res.end();\n}\n"

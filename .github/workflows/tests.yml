@@ -71,6 +71,12 @@ jobs:
             test_real_code_patterns.py \
             test_js_data_access.py \
             test_js_frameworks.py \
+            test_js_access.py \
+            test_python_access.py \
+            test_frontend_requests.py \
+            test_changes_in_real_code.py \
+            test_given_files.py \
+            test_hidden_or_moved.py \
             test_finding_tests.py \
             test_agent.py \
             test_live_checks.py \

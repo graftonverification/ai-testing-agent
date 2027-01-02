@@ -37,6 +37,39 @@ def test_pydantic_models_are_read_with_inheritance_and_defaults():
                       "Item": {"id": True, "name": True, "note": False, "tags": False, "size": True}}
 
 
+NAMES = "class Order(BaseModel):\n{0}    user_id: int\n    note: str = ''\n"
+CAMEL = {"userId": True, "note": False}
+
+
+@pytest.mark.parametrize("told, sent, answered", [
+    ("    model_config = ConfigDict(alias_generator=to_camel)\n", CAMEL, ["userId", "note"]),
+    ("    model_config = ConfigDict(alias_generator=AliasGenerator(to_camel))\n", None, None),
+    ("    model_config = {'alias_generator': to_pascal}\n", {"UserId": True, "Note": False}, ["UserId", "Note"]),
+    ("    class Config:\n        alias_generator = to_camel\n", CAMEL, ["userId", "note"]),
+    ("    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)\n", {"userId": False, "user_id": False, "note": False}, ["userId", "note"]),
+    ("    kind: str = Field(alias='type')\n", {"type": True, "user_id": True, "note": False}, ["type", "user_id", "note"]),
+    ("    kind: str = Field(validation_alias='in', serialization_alias='out')\n", {"in": True, "user_id": True, "note": False}, ["out", "user_id", "note"]),
+    ("    kind: Annotated[str, Field(alias='type')]\n", {"type": True, "user_id": True, "note": False}, ["type", "user_id", "note"]),
+    ("    model_config = ConfigDict(alias_generator=our_rule)\n", None, None), ("    model_config = OURS\n", None, None), ("    kind: str = Field(alias=NAME)\n", None, None)])
+def test_a_model_may_have_other_names_for_its_fields(told, sent, answered):
+    """What a request calls a field, and what a response calls it. None: the source does not say, so nothing is compared."""
+    found = _models(NAMES.format(told))["Order"]
+    assert found.unknown == (sent is None)
+    assert sent is None or (found, found.answered) == (sent, answered)
+
+
+def test_a_function_of_the_application_may_be_named_like_one_of_pydantic():
+    assert _models("def to_camel(name):\n    return name.upper()\n" + NAMES.format("    model_config = ConfigDict(alias_generator=to_camel)\n"))["Order"].unknown
+
+
+@pytest.mark.parametrize("sent, wrong", [("{ userId: 1 }", []), ("{ user_id: 1 }", ["POST /orders: the frontend does not send `userId`, which the backend requires"])])
+def test_a_request_must_use_the_other_name(tmp_path, sent, wrong):
+    (tmp_path / "app.py").write_text("from fastapi import FastAPI\napp = FastAPI()\n" + NAMES.format("    model_config = ConfigDict(alias_generator=to_camel)\n")
+                                     + "@app.post('/orders')\ndef add(order: Order): ...\n")
+    (tmp_path / "web.js").write_text(f"fetch('/orders', {{ method: 'POST', body: JSON.stringify({sent}) }});\n")
+    assert [t for t in _titles(app_audit.audit(app_audit.build_model(str(tmp_path))), "wrong_now") if "does not send" in t] == wrong
+
+
 def test_a_fastapi_handler_declares_body_query_and_response():
     source = (
         "class Item(BaseModel):\n"

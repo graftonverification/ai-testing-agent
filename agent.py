@@ -413,7 +413,7 @@ def run(cfg: Config, workdir: Optional[Path] = None, today: Optional[datetime.da
         try:
             memory = agent_memory.load(Path(cfg.memory))
         except agent_memory.MemoryError_ as exc:
-            memory_problem = str(exc)[:200]
+            memory_problem = str(exc)
 
     # 1. Read the source.
     model = app_audit.build_model(cfg.path)
@@ -780,7 +780,7 @@ def render_markdown(run_: AgentRun) -> str:
         extra.append("")
         if role_cleared:
             extra += ["Cleared by these results (the code showed no role check, but every refusal held):", ""]
-            extra += [f"- {f.title}" for f in role_cleared] + [""]
+            extra += [f"- {app_audit.safe(f.title)}" for f in role_cleared] + [""]
         extra += ["A request is made with one id for every path parameter, so “own rows only” rules are not "
                   "tried here with two users' data.", ""]
     if run_.provisional:
@@ -788,7 +788,7 @@ def render_markdown(run_: AgentRun) -> str:
                   f"{run_.proposed_by} proposed which route each requirement is about. A model can be wrong, so "
                   "these are not counted in the verdict. They show what confirming the links would add.", ""]
         for f in run_.provisional:
-            extra += [f"- **{f.title}**", f"  {f.detail} `{f.where}`" if f.where else f"  {f.detail}"]
+            extra += [f"- **{app_audit.safe(f.title)}**", f"  {app_audit.safe(f.detail)}" + (app_audit.safe(f" `{f.where}`") if f.where else "")]
         extra.append("")
     if run_.needs_person:
         extra += ["## Needs a person", ""] + [f"- {line}" for line in run_.needs_person] + [""]

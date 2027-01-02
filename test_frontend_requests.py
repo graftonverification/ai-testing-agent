@@ -146,8 +146,8 @@ SHOP = "@app.get('/shop/orders')\ndef orders(): ...\n\n\n@app.post('/shop/orders
     ("import { API_URL } from './settings';", "fetch(`${API_URL}/${id}`)", [RUN_TIME]),
     ("import { SHOP } from './settings';", "fetch(`${SHOP}/orders`)", [RUN_TIME]),
     ("import { SHOP } from './settings';", "fetch(`${SHOP}/orders${query}`)", [RUN_TIME]),
-    ("import { SHOP } from './settings';", "fetch(`${SHOP}/bills`)", [no_route("GET /bills")]),
-    ("import { SHOP } from './settings';", "fetch(`${SHOP}/orders`, { method: 'PUT' })", [no_route("PUT /orders")]),
+    ("import { SHOP } from './settings';", "fetch(`${SHOP}/bills`)", [RUN_TIME]),              # SHOP may name another server
+    ("import { SHOP } from './settings';", "fetch(`${SHOP}/orders`, { method: 'PUT' })", [RUN_TIME]),
 ])
 def test_what_stands_in_front_of_an_address_by_a_name(model, top, asks, expected):
     assert said(model({"app.py": BACKEND.partition("@app.get")[0] + SHOP, "web.ts": f"{top}\nexport const ask = (id) => {asks};\n"})) == expected
@@ -344,3 +344,18 @@ def test_the_options_of_a_request_are_not_shown(model):
     ("fetch('/config.json')", "node_modules/x/public/config.json", [no_route("GET /config.json")])])
 def test_a_file_that_is_handed_out_as_it_is_needs_no_route(model, request_, file, expected):
     assert said(model({"web/a.ts": request_ + ";\n", file: "{}"})) == expected
+
+
+@pytest.mark.parametrize("handed_on, taken", [
+    ({"http.js": "export const api = axios.create({ baseURL: '/api' });", "index.js": "export { api } from './http';"}, "{ api }"),
+    ({"http.js": "const api = axios.create({ baseURL: '/api' });\nexport default api;", "index.js": "export { default } from './http';"}, "api"),
+    ({"http.js": "export default axios.create({ baseURL: '/api' });", "index.js": "export { default as api } from './http';"}, "{ api }"),
+    ({"http.js": "export const api = axios.create({ baseURL: '/api' });", "index.js": "export * from './http';"}, "{ api }"),
+    ({"http.js": "export const http = axios.create({ baseURL: '/api' });", "index.js": "import { http } from './http';\nexport { http as api };"}, "{ api }")])
+def test_a_client_that_another_file_hands_on(tmp_path, handed_on, taken):
+    (tmp_path / "server.js").write_text("const express = require('express');\nconst app = express();\napp.get('/api/orders', list);\n")
+    for name, text in handed_on.items():
+        (tmp_path / name).write_text("import axios from 'axios';\n" + text + "\n")
+    (tmp_path / "page.js").write_text(f"import {taken} from './index';\napi.get('/orders'); api.get('/nothing');\n")
+    report = app_audit.audit(app_audit.build_model(str(tmp_path)))
+    assert [f.title for f in report.of("wrong_now")] == ["The frontend calls GET /api/nothing, which no backend route defines"]

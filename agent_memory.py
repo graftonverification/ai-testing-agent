@@ -126,11 +126,13 @@ def load(path: Path) -> Memory:
         return Memory()
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         raise MemoryError_(f"the memory file {path} cannot be read: {str(exc)[:100]}") from exc
     made_by = data.get("format") if isinstance(data, dict) else None
     if isinstance(made_by, str) and made_by in EARLIER:
         raise MemoryError_(f"the memory is from an earlier version, which {EARLIER[made_by]}. Choose another file, or delete {path}")
+    if isinstance(made_by, str) and re.fullmatch(r"ata-agent-memory/\d+", made_by) and made_by != FORMAT:
+        raise MemoryError_(f"the memory is from a newer version of this tool. Update the tool, or choose another file than {path}")
     if not isinstance(data, dict) or data.get("format") != FORMAT:
         raise MemoryError_(f"{path} is not an agent memory file. Choose another file, or delete this one")
     runs, faults, read = data.get("runs"), data.get("faults"), data.get("read")

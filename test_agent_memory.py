@@ -494,7 +494,8 @@ def test_a_person_can_take_a_fault_off_the_list(source, tmp_path):
     ('{"mine": true}', "is not an agent memory file"),
     ('{"format": "ata-agent-memory/1", "runs": []}', "did not write down what each run looked at"),
     ('{"format": "ata-agent-memory/2", "runs": [], "faults": {}, "read": []}', "did not read everything that this one reads"),
-    ('{"format": "ata-agent-memory/3", "runs": [{"date"', "cannot be read"),
+    ('{"format": "ata-agent-memory/9", "runs": [], "faults": {}, "read": []}', "is from a newer version of this tool"),
+    ('{"format": "ata-agent-memory/3", "runs": [{"date"', "cannot be read"), ("[" * 100_000, "cannot be read"),
     ('{"format": "ata-agent-memory/3", "runs": [{"date": "d"}], "faults": {}, "read": []}', "is damaged"),
     ('{"format": "ata-agent-memory/3", "runs": [], "faults": {"finding: x": {"title": "x"}}, "read": []}', "is damaged"),
     ('{"format": "ata-agent-memory/3", "runs": [], "faults": {"finding: x": {"title": "x", "first": "d", "last": "d", '

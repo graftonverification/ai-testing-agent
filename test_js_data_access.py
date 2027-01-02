@@ -72,8 +72,8 @@ def test_prisma_calls_and_sql_strings_are_read(tmp_path):
         "PUT /notes/:id": [("write", "Note")],
         "POST /notes/:id/like": [("write", "Note")],
         "GET /public/notes/:id": [("read", "Note")],
-        "GET /search": [],
-    }, "a Prisma model is matched to its table whatever the case; an arrow function with no braces is not followed"
+        "GET /search": [("read", "note")],
+    }, "a Prisma model is matched to its table whatever the case; an arrow function with no braces is followed too"
     data = js_data_access.handler_data("{ rawCount(db); }", "x.ts", 1, js_data_access.index_functions([("s.ts", SERVICE)]))
     assert [(a.kind, a.table, a.filters) for a in data.accesses] == [("read", "note", ["archived"])]
 

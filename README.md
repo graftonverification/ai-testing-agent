@@ -156,7 +156,8 @@ they disagree:
   shows no check.
   For Python backends it also follows each handler to the SQL and SQLAlchemy or SQLModel
   calls it makes, and reports code that uses a table or column the database does not define.
-  JavaScript and TypeScript backends are read more roughly: Prisma calls and SQL strings.
+  JavaScript and TypeScript backends are read more roughly: SQL strings, and Prisma calls, whose
+  names are not compared with the schema.
   For FastAPI backends it compares request bodies, query parameters and responses: a field
   the backend requires that the frontend does not send or the spec does not list, and a
   response field the spec promises that the backend does not return. Frontend bodies are
@@ -173,12 +174,19 @@ they disagree:
 - **Not examined:** stated every time, including any layer it did not find. If it found no
   backend route, it says that nothing could be compared, and that this is not a pass.
 
-An Express router is followed to the file that mounts it, for its address and for the checks
-that stand in front of it. A check counts when it is a middleware or when the handler itself
-asks who the caller is, also through a function of the project. It does not count when its own
-code turns nobody away, as a `current_user` that hands back `None` or a middleware that always
-calls `next()`, and the handler never looks at what it found out. A route that changes data and
-is seen first by a `middleware.ts` or `proxy.ts` that looks at the caller is "unclear".
+A router of Express, FastAPI or Flask is followed to the place that mounts it, for its address and
+for the checks that stand in front of it. A check counts when it is a middleware, a decorator or a
+dependency, or when the handler itself asks who the caller is, also through a function of the
+project. The code of a check is read where it is part of the project: `requireAuth` does not
+count when it turns nobody away, as a `current_user` that hands back `None` or a middleware that
+always calls `next()`, and the handler never looks at what it found out. A check of a library is
+known by its name only. "Shows no access check" is stated as a fact only when everything a request
+passes on its way was found and read. If something on the way may be a check and nobody can tell,
+the finding is "likely" and names it. A route that changes data and is seen first by a
+`middleware.ts` or `proxy.ts` that looks at the caller is "unclear".
+
+What a library answers, such as the sign-in routes of NextAuth or fastapi-users, is listed under "Not
+examined", and a request for it is no missing route. So is a backend that this audit cannot read.
 
 The address of a request may be put together: `'/orders/' + id`, a template text with a
 constant of the same file in it, or a path behind the `baseURL` of a client. A request to
@@ -186,8 +194,15 @@ another server by name is left out, and the report says how many there were. If 
 the server of a client, nothing about its requests is "wrong now", because they may go to
 another backend, unless most of what this client asks for has a route here. A request for a file
 in a `public` or `static` folder needs no route. Of a client made with `ky`, only the address and
-the method are compared, not what it sends. If no route shows the base address of a client, such as `/backend`, and the rest
-of the address fits a route, the audit takes it for a word that the development server removes.
+the method are compared, not what it sends. If no route shows the base address of a client, such as
+`/backend`, and the rest of the address fits a route, the audit takes it for a word that the
+development server removes.
+
+Know these limits. A check inside a handler counts wherever it stands, also behind the change that
+it should prevent. `/v1/orders` and `/v2/orders` are one address to this audit. Words on a page that
+look like a request, such as `fetch('/orders')` in a manual, are read as one. `useFetch` of Nuxt is
+not read. And exit code 0 means that nothing was found wrong, not that everything could be told: read
+"Unclear" and "Not examined" too.
 
 Add your requirements to check the code against them:
 
@@ -473,10 +488,11 @@ CPU. That is why every proposal needs a person's confirmation.
 How well this works on code we did not write is recorded honestly in
 `docs/real-code-trial.md`, and checked on every change by `python trials/planted_faults.py`.
 
-It exits 1 when there is a "wrong now" finding, and 3 when there is none but a source file
-could not be read, or there was no source it can read. It compares the layers with each other; it reads data access but not the
-rest of the handler logic, and does not know your requirements, so a clean result means the
-layers agree, not that the product is right.
+It exits 1 when there is a "wrong now" finding, and 3 when there is none but that is no pass: a
+source file could not be read, there was no source it can read, or it found no backend route. It
+exits 2 when it is given something wrong, or when the report cannot be written. It compares the
+layers with each other; it reads data access but not the rest of the handler logic, and does not
+know your requirements, so a clean result means the layers agree, not that the product is right.
 
 From an OpenAPI spec (auto-detected by `.yaml` extension):
 

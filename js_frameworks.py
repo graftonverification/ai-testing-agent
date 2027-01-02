@@ -3,7 +3,8 @@ js_frameworks.py — how the parts of a JavaScript or TypeScript application are
 
 - Which file and name an import means: `Modules`.
 - Express, Koa and Hono: a router gets the front of its address where it is mounted, often in another
-  file: app.use('/users', requireUser, userRoutes). `Routers` follows that, with the checks on the way.
+  file: app.use('/users', requireUser, userRoutes). `Routers` follows that, with the checks on the way, which
+  js_access.py judges.
 - Next.js: the address of a route is the place of its file, app/api/orders/[id]/route.ts or
   pages/api/orders/[id].ts. `next_address` and `next_handlers` read it.
 - Prisma: the tables stand in schema.prisma. `prisma_models` reads them.
@@ -16,12 +17,12 @@ it cannot follow the source it says so, and the audit asks a person instead of r
 
 from __future__ import annotations
 
+import bisect
 import functools
 import posixpath
 import re
-from typing import Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Set, Tuple
+from typing import Dict, Iterable, Iterator, List, NamedTuple, Optional, Protocol, Set, Tuple
 
-import js_data_access
 import shapes
 
 METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
@@ -46,21 +47,31 @@ def _ends(source: str) -> Dict[int, int]:
     return {**dict(read.texts), **read.closed}
 
 
+_SPACE = re.compile(r"\s*")
+
+
 def _expression_end(source: str, at: int) -> int:
     """Where the expression ends that begins here: at a ; or a , or at the end of a line that does not go on."""
-    ends, begun = _ends(source), at
+    ends, last = _ends(source), -1                                 # the last place that is not empty
     while at < len(source):
         if at in ends:
             at = ends[at]
+            last = at - 1
             continue
         if source[at] in ";,)}]":
             return at
-        if source[at] == "\n" and source[begun:at].strip():
-            behind = re.compile(r"\s*").match(source, at).end()
-            if not re.search(r"(?:=>|[=+?:&|(.])\s*\Z", source[begun:at]) and source[behind:behind + 1] not in tuple(".?:+&|"):
+        if not source[at].isspace():
+            last = at
+        elif source[at] == "\n" and last >= 0 and source[last] not in "=+?:&|(." and source[last - 1:last + 1] != "=>":
+            if source[_SPACE.match(source, at).end():][:1] not in tuple(".?:+&|"):
                 return at
         at += 1
     return at
+
+
+def expression_from(source: str, at: int) -> str:
+    """The expression or the statement that begins here."""
+    return source[at:_expression_end(source, at)]
 
 
 def _code_from(source: str, at: int) -> str:
@@ -80,15 +91,23 @@ def _code_from(source: str, at: int) -> str:
 
 # ── Which file and name an import means ───────────────────────────────────────
 
-_IMPORTED = re.compile(
-    r"\bimport\s+(?P<names>[\w$\s{},*]{1,4000}?)\s+from\s*['\"](?P<file>[^'\"\n]+)['\"]"
+IMPORTED = re.compile(
+    r"\bimport\b(?P<names>[\w$\s{},*]{1,4000}?)\bfrom\s*['\"](?P<file>[^'\"\n]+)['\"]"
     r"|\b(?:const|let|var)\s+(?P<taken>" + _NAME + r"|\{[^}]{1,4000}\})\s*=\s*require\(\s*['\"](?P<from>[^'\"\n]+)['\"]\s*\)"
     r"(?:\.(?P<part>" + _NAME + r"))?")
 _PASSED_ON = re.compile(r"\bexport\s+(?:\*(?:\s+as\s+(?P<whole>" + _NAME + r"))?|\{(?P<names>[^}]*)\})\s*from\s*['\"](?P<file>[^'\"\n]+)['\"]")
 _DEFAULT = re.compile(r"\bexport\s+default\s+(?:async\s+)?(?:(?:function\b\s*\*?|class\b)\s*)?(?!(?:function|class|async|new|await)\b)(" + _NAME + r")"
+                      r"(?![\w$]|\s*\.\s*(?:create|extend)\s*[<(])"                      # export default axios.create(...) has no name
                       r"|\bmodule\.exports\s*=\s*(" + _NAME + r")\s*(?=[;\n]|\Z)")
 _GIVEN = re.compile(r"\bexport\s*\{(?P<listed>[^}]*)\}(?!\s*from)|\bmodule\.exports\s*=\s*\{(?P<several>[^{}]*)\}"
-                    r"|\b(?:module\.)?exports\.(?P<name>" + _NAME + r")\s*=\s*(?P<value>" + _NAME + r")")
+                    r"|\b(?:module\.)?exports\.(?P<name>" + _NAME + r")\s*=\s*(?P<value>(?!(?:async|function|class|new|await)\b)" + _NAME + r")\s*(?=[;,\n]|\Z)")
+# Where a file makes something: const remove = ..., exports.remove = ..., and the methods of a class or an object.
+_DEFINES = re.compile(
+    r"(?<![\w$.])(?:const|let|var|function|class)\s*\*?\s*(?P<made>" + _NAME + r")"
+    r"|(?<![\w$])exports\s*\.\s*(?P<given>" + _NAME + r")(?=\s*=(?!=))"
+    r"|^[ \t]*(?:(?:public|private|protected|static|async|readonly)\s+)*(?P<part>" + _NAME + r")(?=\s*(?:\([^()]{0,500}(?:\([^()]{0,200}\)[^()]{0,200}){0,8}\)\s*(?::[^{};\n]{1,200})?\{"
+    r"|[:=]\s*(?:async\b\s*)?(?:function\b|\(|" + _NAME + r"\s*(?:=>|[(.]))))"
+    r"|(?:\bexport\s+default\b|\bmodule\s*\.\s*exports\s*=(?!=))(?P<alone>)\s*(?:async\s+)?(?:function\b\s*\*?\s*)?(?=\(|" + _NAME + r"\s*=>)", re.MULTILINE)
 _REQUIRED = re.compile(r"require\(\s*['\"]([^'\"\n]+)['\"]\s*\)(?:\.(" + _NAME + r"))?")
 _CONSTANT = re.compile(r"(?<![\w$.])const\s+(" + _NAME + r")\s*(?::\s*string\s*)?=\s*(['\"`])((?:(?!\2)[^\\\n])*)\2(?!\s*(?:\+|\?|\|\|))")
 
@@ -102,7 +121,7 @@ def _pairs(names: str) -> List[Tuple[str, str]]:
 def _taken(source: str) -> Dict[str, Tuple[str, str]]:
     """What a file imports: the name here → (the address of the import, the name there)."""
     taken = {}
-    for m in _IMPORTED.finditer(source):
+    for m in IMPORTED.finditer(source):
         address, names = m.group("file") or m.group("from"), m.group("names") or m.group("taken")
         if m.group("from") and address[0] != "." and re.match(r"\s*\(", source[m.end():m.end() + 9]):
             continue                                              # const router = require('express').Router() is made here
@@ -130,7 +149,18 @@ def _given(source: str) -> Dict[str, str]:
             given.update({outside: inside for outside, inside in _pairs(m.group("several"))})
     for m in _DEFAULT.finditer(source):
         given.setdefault("default", m.group(1) or m.group(2))
+    if _ROUTER_GIVEN.search(source):
+        given["default"] = "default"
     return given
+
+
+def _defined(source: str) -> Dict[str, int]:
+    """The name of each thing that a file makes → the place behind that name. "" is what it gives away without a name."""
+    found: Dict[str, Dict[str, int]] = {"made": {}, "given": {}, "part": {}, "alone": {}}
+    for m in _DEFINES.finditer(source):
+        kind = next(name for name, value in m.groupdict().items() if value is not None)
+        found[kind].setdefault(m.group(kind), m.end(kind))
+    return {**found["part"], **found["given"], **found["made"], **found["alone"]}
 
 
 def _passed_on(source: str) -> List[Tuple[str, str, str]]:
@@ -153,63 +183,116 @@ class Modules:
         self._given = {file: _given(source) for file, source in self.sources.items()}
         self._passed = {file: _passed_on(source) for file, source in self.sources.items()}
         self._texts: Dict[str, Dict[str, str]] = {}
+        self._defined: Dict[str, Dict[str, int]] = {}
+        self._outside: Dict[Key, Optional[Key]] = {}
+        self._meant: Dict[Tuple[str, str], List[str]] = {}
         self._places: Dict[str, List[Tuple[str, str]]] = {}       # last part of the name an import uses → [(that name, file)]
+        self.endings = [(posixpath.dirname(file), re.findall(r"['\"`]([\w.]+)['\"`]", told.group(1)))      # a folder, and its pageExtensions
+                        for file, source in self.sources.items() if _NEXT_SETTINGS.search(file) for told in [_ENDINGS.search(source)] if told]
         for file in self.sources:
             place = re.sub(r"(/index)?\.\w+$", "", file)
             self._places.setdefault(place.rpartition("/")[2], []).append((place, file))
 
+    def passed_on(self, file: str) -> List[Tuple[str, str, str]]:
+        """What a file gives away from others, see _passed_on."""
+        return self._passed[file]
+
     def meant(self, file: str, address: str) -> List[str]:
         """The files an import may mean: './http' is http.ts or http/index.ts beside this file, '@/lib/http' any lib/http."""
+        if (file, address) not in self._meant:
+            self._meant[file, address] = self._files_meant(file, address)
+        return self._meant[file, address]
+
+    def _files_meant(self, file: str, address: str) -> List[str]:
         beside = address.startswith(".")
         name = posixpath.normpath(posixpath.join(posixpath.dirname(file), address)) if beside else re.sub(r"^[@~#][\w-]*/", "", address)
         name = re.sub(r"(/index)?(\.[cm]?[jt]sx?)?$", "", name)
-        return [f for place, f in self._places.get(name.rpartition("/")[2], [])
-                if place == name or not beside and "/" in address and place.endswith("/" + name)]
+        found = [f for place, f in self._places.get(name.rpartition("/")[2], [])
+                 if place == name or not beside and "/" in address and place.endswith("/" + name)]
+        if len(found) < 2:
+            return found
+        own = posixpath.dirname(file).split("/")
 
-    def outside(self, file: str, name: str, depth: int = 0) -> Optional[Key]:
+        def shared(other: str) -> int:
+            return next((i for i, (a, b) in enumerate(zip(own, other.split("/"))) if a != b), min(len(own), other.count("/")))
+
+        most = max(map(shared, found))
+        return [f for f in found if shared(f) == most]            # of its own application, before another one beside it
+
+    def outside(self, file: str, name: str) -> Optional[Key]:
         """Where the thing is made that a file gives away under a name, through the files that only pass it on."""
-        if depth > 5:
+        if (file, name) not in self._outside:
+            self._outside[file, name] = self._search(file, name, set(), 0)
+        return self._outside[file, name]
+
+    def _search(self, file: str, name: str, seen: Set[Key], depth: int) -> Optional[Key]:
+        if (file, name) in seen or depth > 30:                    # files that pass on to each other
             return None
+        seen.add((file, name))
         here = self._given[file].get(name)
         if here:
-            return self.inside(file, here, depth + 1)
+            taken = self.taken[file].get(here)
+            return (file, here) if taken is None else next(
+                (found for other in self.meant(file, taken[0]) for found in [self._search(other, taken[1], seen, depth + 1)] if found), None)
         for given, address, there in self._passed[file]:
             if given in (name, "*"):
                 for other in self.meant(file, address):
-                    found = self.outside(other, name if given == "*" else there, depth + 1)
+                    found = self._search(other, name if given == "*" else there, seen, depth + 1)
                     if found and (given != "*" or self.place(*found) is not None):
                         return found
         return None if name == "*" else (file, "" if name == "default" else name)
 
-    def inside(self, file: str, name: str, depth: int = 0) -> Optional[Key]:
+    def inside(self, file: str, name: str) -> Optional[Key]:
         """Where the thing is made that a file uses under a name. None when it comes from a library."""
         taken = self.taken[file].get(name)
         if taken is None:
             return file, name
-        return next((found for other in self.meant(file, taken[0]) for found in [self.outside(other, taken[1], depth + 1)] if found), None)
+        return next((found for other in self.meant(file, taken[0]) for found in [self.outside(other, taken[1])] if found), None)
 
     def made_of(self, file: str, expression: str) -> Optional[Key]:
-        """Where the thing is made that an expression means: userRoutes, users.router, require('./users')."""
+        """Where the thing is made that an expression means: userRoutes, users.router, require('./users'), orderController.remove."""
         expression = re.sub(r"\.default$", "", expression.strip())
         required = _REQUIRED.fullmatch(expression)
         dotted = re.fullmatch(r"(" + _NAME + r")\.(" + _NAME + ")", expression)
         if required:
             address, name = required.group(1), required.group(2) or "default"
-        elif dotted and dotted.group(1) in self.taken[file]:
-            address, name = self.taken[file][dotted.group(1)][0], dotted.group(2)
+        elif dotted:
+            owner, name = dotted.groups()
+            address, whole = self.taken[file].get(owner, ("", ""))
+            if whole not in ("default", "*"):                     # made here, or an object that a file gives away by its name
+                return self._part(file, owner, name)
         else:
             return self.inside(file, expression) if re.fullmatch(_NAME, expression) else None
-        return next((found for other in self.meant(file, address) for found in [self.outside(other, name)] if found), None)
+        found = next((found for other in self.meant(file, address) for found in [self.outside(other, name)] if found), None)
+        part = self._part(file, dotted.group(1), name) if dotted and (found is None or self.place(*found) is None) else None
+        return part or found
+
+    def _part(self, file: str, owner: str, name: str) -> Optional[Key]:
+        """Where a part of an object is made: remove of orders = { remove() {...} }, and of orders = new OrderController()."""
+        made = (file, "") if owner == "this" else self.inside(file, owner)
+        at = self.place(*made) if made and made[1] else None
+        source = self.sources[made[0]] if made else ""
+        instance = re.compile(r"[^=;{}\n]{0,200}=\s*new\s+(" + _NAME + ")").match(source, at) if at is not None else \
+            re.search(r"(?:\bexport\s+default|\bmodule\.exports\s*=)\s*new\s+(" + _NAME + ")", source) if made and not made[1] else None
+        if made and instance:
+            made = self.inside(made[0], instance.group(1))
+        return (made[0], name) if made and self.place(made[0], name) is not None else None
 
     def place(self, file: str, name: str) -> Optional[int]:
         """Where a file makes the thing of this name: the place behind the name."""
-        found = re.search(r"(?<![\w$.])(?:const|let|var|function|class)\s*\*?\s*" + re.escape(name) + r"(?![\w$])", self.sources[file]) if name else None
-        return found.end() if found else None
+        if file not in self._defined:
+            self._defined[file] = _defined(self.sources[file])
+        return self._defined[file].get(name)
 
     def code(self, key: Optional[Key]) -> str:
         """The code of a function, or "" when it is not in this application."""
         at = self.place(*key) if key else None
         return _code_from(self.sources[key[0]], at) if key and at is not None else ""
+
+    def line(self, key: Key) -> int:
+        """The line where a thing is made, 0 when it is not in this application."""
+        at = self.place(*key)
+        return 0 if at is None else _line(self.sources[key[0]], at)
 
     def texts(self, file: str) -> Dict[str, str]:
         """The texts that a file knows by a name, its own and those it imports: const API_URL = '/api'."""
@@ -236,6 +319,15 @@ def constants(source: str) -> Dict[str, str]:
     return dict(_constants(source))
 
 
+_SETTING = re.compile(r"(?<![\w$.])const\s+(" + _NAME + r")\s*(?::\s*string\s*)?=\s*((?:process\.env|import\.meta\.env|window|globalThis|config|settings|env)\b[\w$.!?\[\]'\"]*)")
+
+
+@functools.lru_cache(maxsize=256)
+def settings(source: str) -> Dict[str, str]:
+    """What a file calls a setting, and which one it is: const API_URL = process.env.ORDERS_URL || '...' is ${process.env.ORDERS_URL}."""
+    return {m.group(1): "${" + m.group(2).rstrip("!?.") + "}" for m in _SETTING.finditer(source)}
+
+
 def _filled_in(text: str, known: Dict[str, str]) -> str:
     """A text with the constants in their place: ${API_URL}/orders is /api/orders."""
     for _ in range(3):
@@ -256,159 +348,136 @@ def _spelled(expression: str, known: Dict[str, str]) -> Optional[str]:
     return None if "${" in whole else whole
 
 
-# ── Who checks the caller ─────────────────────────────────────────────────────
-
-_WORDS = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+")
-# What a function does that makes or ends a session, or fills in its parts. It does not ask who is calling.
-_MAKES = set("create set sign generate issue make new delete destroy clear revoke invalidate hash send save store insert add update encode "
-             "encrypt log logout login register refresh request write build render use init initialize reset assign grant remove end start "
-             "count list map format connect".split())
-_NOT_A_CHECK = set("optional maybe anonymous public storage limit limiter provider config options error".split())
-_THE_CALLER = set("auth authenticate authenticated authentication authorize authorise authorized authorised authorization authorisation session "
-                  "jwt guard protect protected".split())
-_WHO = set("identity principal claims bearer".split())               # getIdentity(), and not emailIdentity()
-_A_SETTING = set("secret name key age ttl lifetime duration expiry expires store path prefix url".split())     # sessionSecret()
-_RIGHTS = set("access permission permissions role roles admin owner ownership membership allowed authorized scope scopes".split())
-_PEOPLE = set("user login signin member account tenant workspace organization organisation team customer".split())
-_SECRET_WORDS = set("signature hmac webhook secret key caller".split())
-_OF_A_REQUEST = re.compile(r"\b(?:req|request|headers?|cookies?|ctx|context|event|c)\b")
-_CALLED = re.compile(r"(?<![\w$.])(" + _DOTTED + r")\s*(?:<[^()<>]{0,200}>)?\(")
-_REFUSES = re.compile(r"\b(?:status|sendStatus|code|statusCode)\s*[(:=]\s*40[13]\b|['\"`](?:unauthori[sz]ed|unauthenticated|forbidden|not authenticated)\b",
-                      re.IGNORECASE)
-# The secret of a caller, as it is read. headers: { Authorization: key } sends one, and is no check.
-_READS_A_SECRET = re.compile(
-    r"\bheaders?\b\s*(?:\(\s*\)\s*\)?)?\s*(?:\??\.\s*get\s*\(|\[|\()\s*['\"`](?:authorization|x-api-key|stripe-signature|x-hub-signature[\w-]*|svix-signature|x-signature)['\"`]"
-    r"|\bheaders\??\.authorization\b(?!\s*=[^=])|\bCRON_SECRET\b"
-    r"|\bcookies\b\s*(?:\(\s*\)\s*\)?)?\s*\??\.\s*get\s*\(\s*['\"`][^'\"`]*(?:session|token|auth)", re.IGNORECASE)
-_TOO_COMMON = set("get set has find json text then catch map filter send status next log error info warn push parse create update delete "
-                  "remove save load run execute query handle handler".split())
-
-
-def asks_who_calls(name: str, arguments: str = "") -> bool:
-    """Whether the name of a function says that it looks at who is calling, or at what that caller may do."""
-    parts = [[word.lower() for word in _WORDS.findall(part)] for part in re.split(r"\??\.", name)]
-    last, said = parts[-1], {word for part in parts for word in part}
-    if not last or last[0] in _MAKES or said & _NOT_A_CHECK:
-        return False
-    words, first = set(last), last[0]
-    if words & _THE_CALLER and last[-1] not in _A_SETTING or any(part in (["auth"], ["jwt"], ["session"]) for part in parts[:-1]):
-        return True                                               # getServerSession, supabase.auth.getUser, jwt.verify
-    if last[-1] in _WHO:
-        return first in {"get", "require", "verify", "resolve", "current", "load", "extract", "read"}
-    if "token" in words:                                          # getToken({ req }), and not getToken() of another service
-        return first in {"verify", "validate", "check", "require", "decode", "authenticate"} or bool(_OF_A_REQUEST.search(arguments))
-    if "user" in words and (words & {"current", "server", "signed", "logged", "request", "cookie", "cookies", "headers"}
-                            or last == ["get", "user"] and (not arguments.strip() or _OF_A_REQUEST.search(arguments))):
-        return True
-    return (first in {"has", "check", "verify", "ensure", "require", "assert", "validate", "enforce", "is"} and bool(words & _RIGHTS)
-            or first in {"require", "ensure", "enforce", "verify", "assert"} and bool(words & _PEOPLE)
-            or first in {"verify", "validate", "check"} and bool(words & _SECRET_WORDS)
-            or first == "can" and len(last) > 1 or last in (["construct", "event"], ["timing", "safe", "equal"]))
-
-
-# What a middleware does to answer a request itself, or to end it: res.status(401), throw, next(error).
-_ENDS_A_REQUEST = re.compile(r"\b(?:status|sendStatus|code|statusCode|writeHead|redirect|reject|abort|json|send|end|render)\s*(?:\(|=(?!=))|\bthrow\b"
-                             r"|\bnext\s*\(\s*[^)\s]")
-_HANDS_ON = re.compile(r"\bnext\s*\(\s*\)")
-_FAILS_FOR_STRANGERS = re.compile(r"(?<![\w$])(?:verify|decode|validate|authenticate|require|ensure|assert|check)[\w$]*\s*\(", re.IGNORECASE)
-_FILLS_IN = re.compile(r"\b(?:req|request|ctx|context|c|res\s*\.\s*locals|state)\s*\.\s*(" + _NAME + r")\s*=(?!=)")
-# These give back nothing for somebody who is not signed in. They turn nobody away.
-_ONLY_ASKS = re.compile(r"\b(?:const|let|var)\s+(?P<answer>" + _NAME + r"|\{[^=;]{1,200}\})\s*=\s*await\s+"
-                        r"(?P<name>getServerSession|auth|getSession|getToken|currentUser|" + _DOTTED + r"\.auth\.(?:getUser|getSession))\s*\(")
-
-
-def _lets_everybody_pass(code: str) -> bool:
-    """Whether a middleware hands every request on: it calls next(), and nothing in it can turn a caller away."""
-    fails = _FAILS_FOR_STRANGERS.search(code) and not re.search(r"\bcatch\b", code)
-    return bool(_HANDS_ON.search(code)) and not _ENDS_A_REQUEST.search(code) and not fails
-
-
-def _stops_without(code: str, filled: Iterable[str]) -> bool:
-    """Whether code stops a stranger because of what a middleware did not fill in: if (!req.user), or req.user.id, which fails."""
-    for name in filled:
-        said = r"(?<![\w$])(?:req|request|ctx|context|c|res\s*\.\s*locals|state)\s*\.\s*" + re.escape(name) + r"(?![\w$])"
-        if re.search(r"!\s*" + said + "|" + said + r"\s*(?:\.|\[|[=!]==?|&&|\|\||\?(?!\.))|\bif\s*\([^{;]*" + said, code):
-            return True
-        if re.search(r"\{[^{}]*(?<![\w$])" + re.escape(name) + r"(?![\w$])[^{}]*\}\s*=\s*(?:req|request|ctx|context|c|res\.locals)\b", code):
-            return True                                           # const { user } = req
-    return False
-
-
-def idle_checks(names: Iterable[str], code: str, index: js_data_access.FunctionIndex) -> List[str]:
-    """Those checks of a route that let everybody pass, when its handler does not stop a stranger either."""
-    idle = []
-    for name in names:
-        there = index.get(name.rpartition(".")[2], [])
-        if len(there) == 1 and _lets_everybody_pass(there[0][1]):
-            behind = [code] + [index[called][0][1] for called in {m.group(1).rpartition(".")[2] for m in _CALLED.finditer(code)}
-                               if len(index.get(called, [])) == 1 and called not in _TOO_COMMON and index[called][0][1] != there[0][1]]
-            if not any(_stops_without(part, _FILLS_IN.findall(there[0][1])) for part in behind):
-                idle.append(name)
-    return idle
-
-
-def _never_looked_at(code: str) -> List[str]:
-    """What asks who is calling and whose answer the code never mentions again: const session = await auth();"""
-    unused = []
-    for m in _ONLY_ASKS.finditer(code):
-        answers = re.findall(_NAME, re.sub(_NAME + r"\s*:", "", m.group("answer")))
-        if answers and not any(re.search(r"(?<![\w$.])" + re.escape(answer) + r"(?![\w$])", code[m.end():]) for answer in answers):
-            unused.append(m.group("name"))
-    return unused
-
-
-def checks_inside(code: str, index: js_data_access.FunctionIndex, depth: int = 2, without: Iterable[str] = ()) -> List[str]:
-    """What in the code of a handler looks at who is calling, also in the functions it calls."""
-    without = [*without, *_never_looked_at(code)]
-    found: List[str] = []
-    called = []
-    for m in _CALLED.finditer(code):
-        name = m.group(1).replace("?", "")
-        if name in without:
-            continue
-        called.append(name)
-        # A function deeper down compares secrets for other reasons too, as one that asks whether a proxy can be trusted.
-        if name not in found and not (depth < 2 and name.endswith("timingSafeEqual")) \
-                and asks_who_calls(name, (shapes.arguments_of(code, m.end() - 1) or [""])[0]):
-            found.append(name)
-    if _READS_A_SECRET.search(code):
-        found.append("reads a header or cookie of the caller")
-    if depth == 2 and _REFUSES.search(code):                      # only the handler itself: a function that reports errors knows 401 too
-        found.append("refuses with 401 or 403")
-    if not found and depth:
-        for name in dict.fromkeys(called):
-            owner, _, last = name.rpartition(".")
-            there = index.get(last, [])
-            if len(there) == 1 and there[0][1] != code and not (owner and last in _TOO_COMMON):
-                inner = checks_inside(there[0][1], index, depth - 1)
-                if inner:
-                    return [name]
-    return found[:3]
-
-
 # ── Express, Koa and Hono: where a router is mounted ──────────────────────────
 
+_MAKES_A_ROUTER = r"express|Router|PromiseRouter|Koa|Hono|OpenAPIHono|require\(\s*['\"]express['\"]\s*\)"
 _ROUTER_MADE = re.compile(r"(?<![\w$.])(?:const|let|var)\s+(?P<name>" + _NAME + r")\s*(?::[^=;\n]{0,120})?=\s*(?:await\s+)?(?:new\s+)?"
-                          r"(?:(?:" + _NAME + r"|require\(\s*['\"][^'\"]+['\"]\s*\))\s*\.\s*)?(?P<kind>express|Router|PromiseRouter|Koa|Hono|OpenAPIHono)\s*(?:<[^()]{0,200}>)?(?=\()")
+                          r"(?:(?:" + _NAME + r"|require\(\s*['\"][^'\"]+['\"]\s*\))\s*\.\s*)?(?P<kind>" + _MAKES_A_ROUTER + r")\s*(?:<[^()]{0,200}>)?(?=\()")
+_ROUTER_GIVEN = re.compile(r"(?:\bexport\s+default|\bmodule\.exports\s*=)\s*(?:new\s+)?(?:(?:" + _NAME + r"|require\(\s*['\"][^'\"]+['\"]\s*\))\s*\.\s*)?"
+                           r"(?P<kind>" + _MAKES_A_ROUTER + r")\s*(?:<[^()]{0,200}>)?(?=\()")       # export default Router().get(...)
 _PREFIXED = re.compile(r"(?<![\w$.])(" + _NAME + r")\s*\.\s*prefix\(\s*(['\"`])(/[^'\"`\n]*)\2")
 _USE = re.compile(r"(?<![\w$.])(?:this\s*\.\s*)?(" + _NAME + r")\s*\.\s*(use|route|all)\s*(?=\()")
+_APOLLO = re.compile(r"\.\s*applyMiddleware\s*\(\s*(?=\{)")
+_PLUGIN = re.compile(r"\.\s*register\s*\([^;{}]{0,300}\{[^{}]{0,300}\bprefix\b")
 # What an application calls itself. Its routes have no address in front of them.
 _WHOLE_APPLICATION = {"app", "server", "application"}
 # for (const file of readdirSync('routes')) app.use(require('./routes/' + file)): no router is named.
 _LOADS_BY_ITSELF = re.compile(r"\breaddir|\bglob(?:Sync)?\s*\(|import\.meta\.glob|\brequire\s*\(\s*(?![\"'`][^\"'`$]*[\"'`]\s*\))\S")
-# express-session and passport keep track of a visitor. They turn nobody away.
-_KEEPS_TRACK = re.compile(r"(?:^|\.)(?:express|cookie)?-?_?session$|^passport\.initialize$", re.IGNORECASE)
 # What a library is given a whole address for. What it answers there does not stand in this source.
 _LIBRARY = re.compile(r"graphql|yoga|apollo|trpc|proxy|swagger|redoc|static|handler|serve|express_?middleware|inngest|uploadthing", re.IGNORECASE)
 _NO_LIBRARY = re.compile(r"error|not_?found|limit|log|catch|async|fallback|missing|valid", re.IGNORECASE)
+_IS_FUNCTION = re.compile(r"\s*(?::[^=;]{0,200}?)?=\s*(?:async\s*)?(?:function\b|\([^()]*(?:\([^()]*\)[^()]*)*\)\s*(?::[^={;]{0,200})?=>|" + _NAME + r"\s*=>)")
+# setupProxy.js of Create React App stands between the page and the backend while somebody develops. It answers nothing itself.
+_WHILE_DEVELOPING = re.compile(r"(?:^|/)setupProxy\.[jt]s$")
 _INLINE = re.compile(r"(?:async\s*)?(?:function\b|\(|" + _NAME + r"\s*=>)")
 _FOR_ERRORS = re.compile(r"(?:async\s*)?(?:function\s*\w*\s*)?\(\s*_?(?:err|error|e)\b")
+_HANDS_ON = re.compile(r"\bnext\s*\(\s*\)")
+# What a middleware does to answer a request itself, or to end it: res.status(401), throw, next(error).
+_ENDS_A_REQUEST = re.compile(r"\b(?:status|sendStatus|code|statusCode|writeHead|redirect|reject|abort|json|send|sendFile|end|render|text|body|html)\s*(?:\(|=(?!=))|\bthrow\b"
+                             r"|\bnext\s*\(\s*[^)\s]")
+# require('./orders')(app), registerOrders(app, db): a function of the application that is given the application itself.
+_GIVEN_TO = re.compile(r"(?<![\w$.])(require\(\s*['\"][^'\"\n]+['\"]\s*\)(?:\." + _NAME + r")?|(?!(?:if|for|while|switch|return|function|require)\b\s*\()" + _DOTTED + r")\s*(?=\()")
+
+# What a middleware does with somebody who is not signed in. js_access.py tells which of these it is.
+GUARD, IDLE, NOTHING, PERHAPS = "guard", "idle", "nothing", "perhaps"
+
+
+class Verdict(NamedTuple):
+    kind: str                       # one of the four above
+    name: str = ""                  # what the source calls it
+    fills: Tuple[str, ...] = ()     # what an idle one writes into the request: `user` of req.user = ...
+    why: str = ""                   # what an idle one does wrong, when it is more than letting strangers through
+
+
+_FURTHER = re.compile(r"\s*\.\s*(" + _NAME + r")\s*(?:<[^()]{0,200}>)?\s*(?=\()")
+_BEGINS_A_CHAIN = re.compile(r"(?<![\w$.])(?:this\s*\.\s*)?(" + _NAME + r")(?=\s*\.\s*\w+\s*[(<])")
+
+
+@functools.lru_cache(maxsize=256)
+def _links(source: str) -> Tuple[Tuple[str, str, int, int, bool], ...]:
+    """The calls of every chain: app.use(cors()).get('/orders', list) as (app, use, ...) and (app, get, place, bracket, first)."""
+    found, ends = [], _ends(source)
+    begun = [(m.group(1), m.end(), True) for m in _BEGINS_A_CHAIN.finditer(source)]
+    begun += [(m.group("name"), ends.get(m.end(), m.end()), False) for m in _ROUTER_MADE.finditer(source)]      # new Hono().get(...)
+    begun += [("default", ends.get(m.end(), m.end()), False) for m in _ROUTER_GIVEN.finditer(source)]
+    for name, at, first in begun:
+        link = _FURTHER.match(source, at)
+        while link and link.end() in ends:
+            found.append((name, link.group(1), link.start(1), link.end(), first))
+            link, first = _FURTHER.match(source, ends[link.end()]), False
+    return tuple(found)
+
+
+def addresses_of(path: str) -> List[str]:
+    """The addresses that a path of Express, Koa or Hono stands for: /tags/:name? is /tags and /tags/:name, /files/* takes the rest."""
+    path = re.sub(r"(:\w+)(?:\((?:[^()]|\([^()]*\))*\)|\{[^{}]*\})", r"\1", path)            # /:id(\\d+), /:id{[0-9]+}
+    path = re.sub(r"(?:/?\{/?\*\w*\}|/?\(\.\*\)|/?\*\w*)$", "/{rest...}", path)               # /files/*, /*splat, {/*rest}
+    optional = re.search(r"/:\w+\?|\{(/[^{}]*)\}", path)
+    if not optional or len(path) > 400:
+        return [path]
+    inside = optional.group(1) or optional.group().rstrip("?")
+    return [found for part in ("", inside) for found in addresses_of(path[:optional.start()] + part + path[optional.end():] or "/")]
+
+
+class Declared(NamedTuple):
+    """A route as the source declares it: router.delete('/:id', requireAdmin, removeOrder)."""
+    router: str
+    method: str             # "" for all(): it answers every method, or it only stands in front of the others
+    path: str
+    at: int
+    given: List[str]        # what stands behind the address: requireAdmin, removeOrder
+    call: str               # the whole bracket
+
+
+_PLAIN = re.compile(r"(?<![\w$])(" + _NAME + r")\s*\.\s*(get|post|put|patch|delete)\s*(?:<[^()]{0,200}>)?\s*(?=\(\s*['\"`]/)", re.IGNORECASE)
+_ITS_ADDRESS = re.compile(r"\(\s*(['\"`])(/[^'\"`]*)\1\s*,")
+_CHAIN = re.compile(r"(?<![\w$.])(?:this\s*\.\s*)?(" + _NAME + r")\s*\.\s*route\s*\(\s*(['\"`])(/[^'\"`\n]*)\2\s*\)")
+_LINK = re.compile(r"\s*\.\s*(get|post|put|patch|delete|all)\s*(?=\()")
+
+
+def declared(source: str) -> List[Declared]:
+    """The routes of Express, Koa, Hono and Fastify in a file, also in a chain: router.get('/', list).post('/', add), and
+    router.route('/:id').all(requireUser).delete(drop)."""
+    found: Dict[int, Declared] = {}
+    texts = shapes.script(source).texts
+    begins = [begin for begin, _ in texts]
+
+    def add(name: str, how: str, at: int, paren: int) -> None:
+        address = _ITS_ADDRESS.match(source, paren)
+        inside = bisect.bisect_right(begins, at) - 1
+        if address and paren not in found and not (inside >= 0 and at < texts[inside][1]):      # "app.get('/x', list)" in a text declares nothing
+            given = shapes.arguments_of(source, paren)[1:] or [source[address.end():].split("\n", 1)[0]]
+            found[paren] = Declared(name, how.upper().replace("ALL", ""), address.group(2), at, given, shapes._balanced(source, paren) or given[0])
+
+    for m in _PLAIN.finditer(source):
+        add(m.group(1), m.group(2), m.start(2), m.end())
+    several: List[Declared] = []
+    for name, how, at, paren, _ in _links(source):
+        if how in ("get", "post", "put", "patch", "delete", "all"):
+            add(name, how, at, paren)
+        elif how == "on":                                          # app.on(['GET', 'POST'], '/api/auth/*', handler) of Hono
+            given = shapes.arguments_of(source, paren)
+            addresses = re.findall(r"['\"`](/[^'\"`\n]*)['\"`]", given[1]) if len(given) > 2 and re.match(r"\[?\s*['\"`]/", given[1]) else []
+            several += [Declared(name, method, address, at, given[2:], shapes._balanced(source, paren))
+                        for method in METHODS if addresses and re.search(r"['\"`]" + method + r"['\"`]", given[0]) for address in addresses]
+    for m in _CHAIN.finditer(source):
+        link, before = _LINK.match(source, m.end()), []           # what .all(...) puts in front of the others
+        while link and link.end() in _ends(source):
+            given = shapes.arguments_of(source, link.end())
+            further = _LINK.match(source, _ends(source)[link.end()])
+            if link.group(1) != "all" or not further:
+                found[link.end()] = Declared(m.group(1), link.group(1).upper().replace("ALL", ""), m.group(3), link.start(1), before + given,
+                                             shapes._balanced(source, link.end()))
+            else:
+                before = before + given
+            link = further
+    return sorted([*found.values(), *several], key=lambda route: route.at)
 
 
 class Front(NamedTuple):
-    """What stands in front of the routes of a router, and the access checks that a request passes on the way there."""
+    """What stands in front of the routes of a router, and what a request passes on the way there that has to do with its caller."""
     path: str
-    guards: Tuple[str, ...] = ()
+    checks: Tuple[Verdict, ...] = ()
 
 
 class _Made(NamedTuple):
@@ -418,46 +487,156 @@ class _Made(NamedTuple):
 
 
 class _Use(NamedTuple):
-    line: int
+    at: int                         # the place in its file
     paths: Optional[List[str]]      # None when the source does not show them
-    guards: Tuple[str, ...]
+    checks: Tuple[Verdict, ...]
     mounts: bool
+    method: str = ""                # of a check that stands in front of one method only: app.delete('/orders/*', requireUser)
+    exact: bool = False             # whether it stands in front of these addresses only, and not of all behind them
+    value: str = ""                 # of app.param('id', requireOwner): it runs for each route with an :id
+
+
+def _covers(front: str, path: str, exact: bool = False) -> bool:
+    """Whether an address of app.use() is the beginning of a path, or all of it: /shops/:id of /shops/:shopId/orders."""
+    if ":" not in front:
+        return path == front if exact else path.startswith(front)
+    begins, parts = front.strip("/").split("/"), path.strip("/").split("/")
+    return (len(begins) == len(parts) if exact else len(begins) <= len(parts)) and all(a == b or a[:1] == ":" for a, b in zip(begins, parts))
+
+
+_AFTER_ALL = 10 ** 9                # as a place: behind every other one
+MOST_FRONTS = 50                    # a router that is mounted in more places than this is taken for one that nobody can follow
 
 
 def _routers_made(source: str, known: Dict[str, str]) -> Dict[str, _Made]:
     made = {}
-    for m in _ROUTER_MADE.finditer(source):
+    for m in [*_ROUTER_MADE.finditer(source), *_ROUTER_GIVEN.finditer(source)]:
         options = (shapes.arguments_of(source, m.end()) or [""])[0]
         prefix = _spelled(shapes.option(options, "prefix") or "''", known) if options.startswith("{") else ""
         behind = re.compile(r"\s*\.\s*basePath\(\s*(['\"`])([^'\"`\n]*)\1").match(source, _ends(source).get(m.end(), m.end()))
-        made[m.group("name")] = _Made(m.start(), behind.group(2) if behind else prefix or "", m.group("kind") in ("express", "Koa"))
+        made[m.groupdict().get("name", "default")] = _Made(m.start(), behind.group(2) if behind else prefix or "", re.match(r"express|Koa|require", m.group("kind")) is not None)
     for m in _PREFIXED.finditer(source) if made else ():
         if m.group(1) in made:
             made[m.group(1)] = made[m.group(1)]._replace(prefix=m.group(3))
     return made
 
 
+@functools.lru_cache(maxsize=16)
+def _conditional(source: str) -> List[Tuple[int, int]]:
+    """The parts of a file that run only under a condition, in order: if (process.env.AUTH0) { app.use(checkJwt) }, also without the { }."""
+    ends, found = _ends(source), []
+    for m in re.finditer(r"(?<![\w$.])(?:if\s*(?=\()|else\b\s*(?!if\b))", source):
+        at = ends.get(m.end(), 0) if m.group().startswith("if") else m.end()
+        if at:
+            at = re.compile(r"\s*").match(source, at).end()                                        # type: ignore[union-attr]
+            end = ends.get(at, at) if source[at:at + 1] == "{" else _expression_end(source, at)
+            if found and at <= found[-1][1]:                      # one inside another
+                found[-1] = (found[-1][0], max(found[-1][1], end))
+            else:
+                found.append((at, end))
+    return found
+
+
 def _sometimes(source: str, at: int) -> bool:
-    """Whether this place runs only under a condition: if (process.env.AUTH0) { app.use(checkJwt) }."""
-    return any(start < at < end and source[start] == "{" and re.search(r"\bif\s*\([^{}]*\)\s*\Z", source[max(0, start - 300):start])
-               for start, end in shapes.script(source).closed.items())
+    """Whether this place runs only under a condition."""
+    parts = _conditional(source)
+    nearest = bisect.bisect_right(parts, (at, len(source) + 1)) - 1
+    return nearest >= 0 and at < parts[nearest][1] or re.search(r"(?:&&|\|\||\?|:)\s*\Z", source[max(0, at - 40):at]) is not None
+
+
+class Judge(Protocol):
+    """Who tells what a middleware does with somebody who is not signed in: js_access.Checks."""
+
+    def judge_all(self, file: str, parts: Iterable[str]) -> List[Verdict]:
+        """Everything of these parts that has to do with who is calling, or may have."""
+
+    def named_a_check(self, name: str) -> bool:
+        """Whether a name says that it checks who is calling."""
+
+    def hands_on(self, file: str, part: str) -> bool:
+        """Whether a function calls next(). Of a check of a library this is taken for granted."""
 
 
 class Routers:
     """The routers of an application: what stands in front of each, and who checks the caller on the way."""
 
-    def __init__(self, modules: Modules, is_guard: Callable[[str], bool], index: js_data_access.FunctionIndex):
-        self._modules, self._is_guard, self._index = modules, is_guard, index
+    def __init__(self, modules: Modules, judge: Judge):
+        self._modules, self._judge = modules, judge
         self.made = {file: _routers_made(source, modules.texts(file)) for file, source in modules.sources.items()}
         self._uses: Dict[Key, List[_Use]] = {}
         self._mounted: Dict[Key, List[Tuple[Key, _Use]]] = {}
+        self._given: Dict[Key, List[Tuple[Key, _Use]]] = {}       # app of (app) => {...} → the application that this function is given
         self._libraries: List[Tuple[Key, str, str]] = []          # (router, path, who answers there)
+        self._fronts: Dict[Key, Optional[List[Front]]] = {}
+        self._before: Dict[Key, List[Tuple[_Use, Optional[Tuple[str, ...]]]]] = {}      # of `checks`, so that it is made once
+        self._steps = 0
+        self.in_front: Set[Tuple[str, int, str, str]] = set()     # (file, line, path, function) of what looks like a route and only stands in front of one
+        self.unseen: List[str] = []                               # the files where a library answers at an address that does not stand there
         self._all_traced = True                                   # it is known what every app.use() is given
+        self._plugins = any(_PLUGIN.search(source) for source in modules.sources.values())
         for file, source in modules.sources.items():
             for m in _USE.finditer(source):
-                self._read(file, source, m)
+                self._read(file, source, m.group(1), m.group(2), m.start(), m.end())
+            for name, how, at, paren, first in _links(source):    # app.use(cors()).use('/orders', orders)
+                if not first and how in ("use", "route"):
+                    self._read(file, source, name, how, at, paren)
+            for m in _APOLLO.finditer(source):                    # server.applyMiddleware({ app, path: '/graphql' })
+                given = shapes._balanced(source, m.end())
+                owner = re.match(_NAME, shapes.option(given, "app") or "")
+                path = shapes._ONE_TEXT.fullmatch(shapes.option(given, "path") or "'/graphql'")
+                if owner and path:
+                    self._libraries.append(((file, owner.group()), path.group(2), f"Apollo in `{file}`"))
             if any(key[0] == file and self._is_router(*key) for key in self._uses):
                 self._all_traced = self._all_traced and not _LOADS_BY_ITSELF.search(source)
+            if _PLAIN.search(source):
+                self._read_in_front(file, source)
+        for file, source in modules.sources.items():
+            if self.made[file] or re.search(r"\(\s*app\b", source):
+                self._read_given(file, source)
+        self._checked_somewhere = any(check.kind != NOTHING for (_, name), uses in self._uses.items() if name.lower() in _WHOLE_APPLICATION
+                                      for use in uses if not use.mounts for check in use.checks)
+
+    def _read_in_front(self, file: str, source: str) -> None:
+        """What stands in front of some routes without app.use(): app.param('id', requireOwner), and app.delete('/orders/:id', requireUser)
+        when the route itself is declared behind it."""
+        for name, how, at, paren, _ in _links(source):
+            given = shapes.arguments_of(source, paren) if how == "param" else []
+            value = shapes._ONE_TEXT.fullmatch(given[0]) if len(given) > 1 else None
+            if value:
+                checks = tuple(self._judge.judge_all(file, given[1:]))
+                self._uses.setdefault((file, name), []).append(_Use(0, [""], checks, False, value=value.group(2)))
+        routes = [route for route in declared(source) if route.method and route.given]
+        last = {(route.router, route.method): route.at for route in routes}
+        for route in routes:
+            if route.at == last[route.router, route.method]:
+                continue
+            checks = tuple(self._judge.judge_all(file, route.given))
+            if not checks or not self._judge.judge_all(file, route.given[-1:]) or not self._judge.hands_on(file, route.given[-1]):
+                continue                                          # the last one answers the request, as a handler does
+            front = re.sub(r"/?\*.*$", "", route.path).rstrip("/") + "/"
+            if any(_covers(front, other.path.rstrip("/") + "/", "*" not in route.path) for other in routes
+                   if other.at > route.at and (other.router, other.method) == (route.router, route.method)):
+                self.in_front |= {(file, _line(source, route.at), address, route.given[-1]) for address in addresses_of(route.path)}
+                self._uses.setdefault((file, route.router), []).append(
+                    _Use(route.at, [front], checks, False, route.method, "*" not in route.path))
+
+    def _read_given(self, file: str, source: str) -> None:
+        """Where the application is given to a function of another file: require('./orders')(app), loaders({ app })."""
+        for m in _GIVEN_TO.finditer(source):
+            given = shapes.arguments_of(source, m.end())
+            plain = {i: name for i, name in enumerate(given) if name in self.made[file] or name == "app"}
+            inside = {key: value or key for argument in given if argument.startswith("{") and len(argument) < 2000
+                      for key, value in re.findall(r"(?<![\w$.])(" + _NAME + r")\s*(?::\s*(" + _NAME + r")\s*)?(?=[,}])", argument)
+                      if (value or key) in self.made[file]}
+            made = self._modules.made_of(file, m.group(1)) if plain or inside else None
+            code = self._modules.code(made) if made else ""
+            if made is None or "(" not in code:
+                continue
+            takes = [re.findall(_NAME, part)[:1] for part in shapes.arguments_of(code, code.index("("))]
+            handed = {takes[i][0]: name for i, name in plain.items() if i < len(takes) and takes[i]}
+            for here, name in {**handed, **inside}.items():
+                if (made[0], here) != (file, name):
+                    self._given.setdefault((made[0], here), []).append(((file, name), _Use(m.start(), [""], (), True)))
 
     def _router(self, file: str, expression: str) -> Optional[Key]:
         """The router that an argument of app.use() means, if it is one: userRoutes, users.routes(), createUserRoutes(db)."""
@@ -475,19 +654,17 @@ class Routers:
         inside = [name for name, router in there.items() if not made[1] or at is not None and at < router.at < at + len(code)]
         return (made[0], inside[0]) if len(inside) == 1 else None
 
-    def _check(self, part: str) -> str:
-        """The name of a middleware that turns callers away who have no right, and "" for any other."""
-        if _FOR_ERRORS.match(part):
-            return ""
-        if _INLINE.match(part):
-            return "a check in place" if checks_inside(part, self._index) else ""
-        called = re.match(_DOTTED, part)
-        name = called.group() if called else ""
-        if not name or _KEEPS_TRACK.search(name) or _NO_LIBRARY.search(name):
-            return ""
-        there = self._index.get(name.rpartition(".")[2], [])
-        says_401 = len(there) == 1 and re.search(r"\b401\b", there[0][1]) and checks_inside(there[0][1], self._index)
-        return name if self._is_guard(name) or says_401 else ""
+    def _listed(self, file: str, part: str) -> List[Key]:
+        """The routers of a list that has a name: app.use('/shop', routers), and routers = [users, orders]."""
+        made = self._modules.made_of(file, part) if re.fullmatch(_NAME, part) else None
+        at = self._modules.place(*made) if made and made[1] else None
+        if made is None or at is None:
+            return []
+        source = self._modules.sources[made[0]]
+        begins = re.compile(r"\s*(?::[^=;\n]{0,120})?=\s*(?=\[)").match(source, at)
+        names = shapes._split_top(shapes._balanced(source, begins.end())[1:-1], ",") if begins else []
+        found = [self._router(made[0], name.strip()) for name in names if name.strip()]
+        return [router for router in found if router] if None not in found else []
 
     def _is_router(self, file: str, name: str) -> bool:
         """Whether name.use() may mount a router: not passport.use(), and not i18n.use()."""
@@ -499,11 +676,29 @@ class Routers:
         called = re.match(_DOTTED, part)
         if part[0] in "'\"`{" or _INLINE.match(part) or not called:
             return True
+        inner = shapes.arguments_of(part, called.end()) if part[called.end():called.end() + 1] == "(" else []
+        if any(self._router(file, argument) for argument in inner if re.match(_NAME, argument)):
+            return False                                          # asyncify(orders): it may hand on to this router
         taken = self._modules.taken[file].get(called.group().partition(".")[0])
         if taken and not self._modules.meant(file, taken[0]):
             return taken[0][:1].isalpha()                         # express, cors. '@/routes' that nobody finds may be a router
         code = self._modules.code(self._modules.made_of(file, called.group()))
         return bool(code) and not re.search(r"(?:Router|express|Koa|Hono)\s*\(|\.\s*(?:use|route)\s*\(", code)
+
+    def routers_in(self, file: str) -> Set[str]:
+        """What a file calls its routers: those it makes, and the application that a function of it is given."""
+        return {*self.made[file], *(name for there, name in self._given if there == file)}
+
+    def no_routers(self, file: str) -> Set[str]:
+        """The names that a file imports and that are no router of the application: router of @inertiajs/react, and api of
+        '@/lib/api' or of a package. An `app` or a `router` may come from a function that makes it, so those stay."""
+        none = set()
+        for name, (address, _) in self._modules.taken[file].items():
+            made = self._modules.inside(file, name)
+            if address.startswith("@inertiajs/") or name.lower() in ("api", "routes") and (
+                    made is None or made[0] != file and made[1] not in self.made[made[0]] and (made[1] or not self.made[made[0]])):
+                none.add(name)
+        return none
 
     def forgotten(self, router: Key) -> bool:
         """Whether nothing mounts this router, although the application mounts its others, each by its name."""
@@ -515,33 +710,62 @@ class Routers:
         if _INLINE.match(part):
             head = re.match(r"(?:async\s*)?(?:function\s*\w*\s*)?\(([^()]*)\)", part)
             takes = [name for name in (head.group(1).split(",") if head else []) if name.strip()]
-            return "a function in place" if len(takes) == 2 and not re.search(r"\b404\b|not\s?found", part, re.IGNORECASE) else ""
+            return "a function in place" if len(takes) == 2 and not re.search(r"\b404\b|not[\s_]?found", part, re.IGNORECASE) else ""
         called = re.match(_DOTTED, part)
         name = called.group() if called else ""
         own = self._modules.made_of(file, name) if name else None
-        if own and own[0] != file:                                # a function of the application: its code says what it does
-            return ""
+        if own and (own[0] != file or _IS_FUNCTION.match(self._modules.sources[file], self._modules.place(*own) or 0)
+                    or re.search(r"\bfunction\s*\*?\s*\Z", self._modules.sources[file][:max(0, (self._modules.place(*own) or 0) - len(own[1]))])):
+            code = self._modules.code(own)                        # a function of the application: its code says what it does
+            ends = code and not re.search(r"\bnext\b", code) and not re.search(r"\b404\b|not[\s_]?found", code, re.IGNORECASE) \
+                and _ENDS_A_REQUEST.search(code) and not _FOR_ERRORS.match(code.lstrip(" =:"))
+            return name if ends else ""
         return name if name and _LIBRARY.search(name) and not _NO_LIBRARY.search(name) else ""
 
-    def _read(self, file: str, source: str, m) -> None:
-        name, how = m.groups()
-        given = [argument for argument in shapes.arguments_of(source, m.end()) if argument]
+    def _read(self, file: str, source: str, name: str, how: str, at: int, paren: int) -> None:
+        given = [argument for argument in shapes.arguments_of(source, paren) if argument]
+        koa = re.match(r"mount\s*(?=\()", given[0]) if len(given) == 1 else None
+        if koa and self._modules.taken[file].get("mount", ("",))[0] == "koa-mount":      # app.use(mount('/shop', shop))
+            given = [argument for argument in shapes.arguments_of(given[0], koa.end()) if argument]
         if not given or how == "route" and len(given) < 2:        # app.route('/orders').get(...) mounts nothing
             return
         paths, rest = self._paths(given, self._modules.texts(file))
+        if len(given) > 1 and paths == [""] and self._names_an_address(file, given[0]):
+            paths, rest = None, given[1:]
         parts = [part.strip() for argument in rest for part in
                  (shapes._split_top(argument[1:-1], ",") if argument.startswith("[") else [argument]) if part.strip()]
         routers = {part: router for part in parts for router in [self._router(file, part)] if router and router != (file, name)}
-        sometimes = _sometimes(source, m.start())
-        guards = [] if sometimes else [check for part in parts if part not in routers for check in [self._check(part)] if check]
-        use = _Use(_line(source, m.start()), paths, tuple(guards), bool(routers))
+        for part in [part for part in parts if part not in routers]:
+            several = self._listed(file, part)
+            if several:
+                parts.remove(part)
+                parts += [f"{part}[{i}]" for i in range(len(several))]
+                routers.update({f"{part}[{i}]": router for i, router in enumerate(several)})
+        checks = self._judge.judge_all(file, [part for part in parts if part not in routers])
+        if _sometimes(source, at):                                # where it runs is not written here
+            checks = [Verdict(PERHAPS, check.name) for check in checks if check.kind != IDLE]
+        use = _Use(at, paths, tuple(checks), bool(routers))
         self._uses.setdefault((file, name), []).append(use)
         for router in routers.values():
             self._mounted.setdefault(router, []).append(((file, name), use))
         if how == "use" and self._is_router(file, name):
             self._all_traced = self._all_traced and all(part in routers or self._traced(file, part) for part in parts)
-        who = self._answers_all(file, parts[-1]) if parts and not routers else ""
+        who = self._answers_all(file, parts[-1]) if parts and not routers and not _WHILE_DEVELOPING.search(file) else ""
+        if who and paths is None and re.search(r"graphql|yoga|apollo", who, re.IGNORECASE):
+            paths = ["/graphql"]                                  # app.use(yoga.graphqlEndpoint, yoga)
+        if who and paths is None:
+            self.unseen.append(file)                              # app.use(route, createProxyMiddleware({ target })): who knows where
         self._libraries += [((file, name), path, f"`{who}` in `{file}`") for path in paths or [] if who and path.strip("/")]
+
+    def _names_an_address(self, file: str, expression: str) -> bool:
+        """Whether the first argument of app.use() is an address that stands elsewhere, and no middleware: ROUTES.USERS, config.api.orders,
+        or route of for (const { route, target } of services) app.use(route, ...)."""
+        if not re.fullmatch(_DOTTED, expression) or self._judge.named_a_check(expression) or self._router(file, expression):
+            return False
+        owner = expression.partition(".")[0]
+        if owner == expression:
+            return owner not in self._modules.taken[file] and self._modules.place(file, owner) is None
+        return self._modules.inside(file, owner) is not None and not self._modules.code(self._modules.made_of(file, expression))
 
     @staticmethod
     def _paths(given: List[str], known: Dict[str, str]) -> Tuple[Optional[List[str]], List[str]]:
@@ -555,29 +779,61 @@ class Routers:
             r"[\w$.]*(?:prefix|path|base|url|root|mount|version)\w*|[A-Z][A-Z\d_]*", first, re.IGNORECASE if "." in first else 0)
         return (None, given[1:]) if len(given) > 1 and unknown else ([""], given)
 
-    def guards(self, router: Key, line: int, path: str) -> List[str]:
-        """The checks that stand before this line on the same router: router.use(requireUser), app.use('/admin', requireAdmin)."""
-        return [guard for use in self._uses.get(router, []) if use.line < line and not use.mounts
-                and any((path.rstrip("/") + "/").startswith(front.rstrip("/") + "/") for front in use.paths or []) for guard in use.guards]
+    def checks(self, router: Key, at: int, path: str, method: str = "") -> List[Verdict]:
+        """What stands before this place on the same router: router.use(requireUser), app.use('/admin', requireAdmin)."""
+        if router not in self._before:
+            self._before[router] = [(use, None if use.paths is None else tuple(front.rstrip("/") + "/" for front in use.paths))
+                                    for use in self._uses.get(router, []) if use.checks and not use.mounts]
+        path = path.rstrip("/") + "/"
+        return [check for use, fronts in self._before[router] if use.at < at and (not use.method or use.method == method)
+                and (not use.value or re.search(":" + re.escape(use.value) + r"(?!\w)", path))
+                and (fronts is None or any(_covers(front, path, use.exact) for front in fronts))
+                for check in (use.checks if use.paths is not None else [Verdict(PERHAPS, check.name) for check in use.checks if check.kind != IDLE])]
 
-    def fronts(self, router: Key, seen: Sequence[Key] = ()) -> Optional[List[Front]]:
+    def fronts(self, router: Key) -> Optional[List[Front]]:
         """What stands in front of the routes of this router, for each place where it is mounted. None when nobody can tell."""
+        if router not in self._fronts:
+            self._steps = 0
+            self._fronts[router] = self._search(router, ())
+        return self._fronts[router]
+
+    def _places(self, router: Key) -> List[Tuple[Key, _Use]]:
+        """Where a router is mounted, and for the `app` of another file, where that one is made or given to this file."""
         file, name = router
+        mounted = self._mounted.get(router, [])
+        if mounted or name in self.made.get(file, {}):
+            return mounted
+        taken = self._modules.made_of(file, name) if name in self._modules.taken[file] else None
+        if taken and taken != router and taken[1] in self.made[taken[0]]:
+            return [(taken, _Use(_AFTER_ALL, [""], (), True))]
+        return self._given.get(router, [])
+
+    def _search(self, router: Key, seen: Tuple[Key, ...]) -> Optional[List[Front]]:
+        if router in self._fronts:
+            return self._fronts[router]
         if router in seen:
             return []
-        made, mounted = self.made.get(file, {}).get(name), self._mounted.get(router, [])
+        self._steps += 1
+        if len(seen) > 20 or self._steps > 500:                   # routers that are mounted on each other again and again
+            return None
+        file, name = router
+        made, places = self.made.get(file, {}).get(name), self._places(router)
         own = made.prefix if made else ""
-        if not mounted:
-            return [Front(own)] if own or made and made.whole or name.lower() in _WHOLE_APPLICATION else None
+        if not places:
+            if not (own or made and made.whole or name.lower() in _WHOLE_APPLICATION) or not made and self._plugins:
+                return None                                       # app.register(users, { prefix: '/users' }) of Fastify may put more in front
+            # What stands in front of the `app` that this file is given by nobody who can be seen.
+            unseen = (Verdict(PERHAPS, f"what comes before it on the `{name}` of another file"),) if not made and self._checked_somewhere else ()
+            return [Front(own, unseen)]
         found: List[Front] = []
-        for parent, use in mounted:
-            above = self.fronts(parent, (*seen, router))
-            if above is None or use.paths is None:
+        for parent, use in places:
+            above = self._search(parent, (*seen, router))
+            if above is None or use.paths is None or len(found) > MOST_FRONTS:
                 return None
             for front in above:
                 for path in use.paths:
-                    guards = (*front.guards, *self.guards(parent, use.line, path), *use.guards)
-                    here = Front(join(join(front.path, path), own), tuple(dict.fromkeys(guards)))
+                    checks = (*front.checks, *self.checks(parent, use.at, path), *use.checks)
+                    here = Front(join(join(front.path, path), own), tuple(dict.fromkeys(checks)))
                     if here not in found:
                         found.append(here)
         return found
@@ -587,6 +843,11 @@ class Routers:
         return {join(front.path, path): who for router, path, who in self._libraries for front in self.fronts(router) or []}
 
 
+def hands_on(part: str) -> bool:
+    """Whether the function of app.all() hands the request on, or a library answers it: a proxy, or a server for GraphQL."""
+    return _HANDS_ON.search(part) is not None or _LIBRARY.search(part.partition("(")[0]) is not None
+
+
 def join(front: str, path: str) -> str:
     """/users and /:id as /users/:id, and /users and / as /users."""
     if not front.strip("/"):
@@ -594,34 +855,19 @@ def join(front: str, path: str) -> str:
     return (front.rstrip("/") + "/" + path.lstrip("/")).rstrip("/")
 
 
-_CHAIN = re.compile(r"(?<![\w$.])(?:this\s*\.\s*)?(" + _NAME + r")\s*\.\s*route\s*\(\s*(['\"`])(/[^'\"`\n]*)\2\s*\)")
-_LINK = re.compile(r"\s*\.\s*(get|post|put|patch|delete|all)\s*(?=\()")
-
-
-def chained(source: str) -> List[Tuple[str, str, str, int, str]]:
-    """router.route('/:id').get(readOrder).delete(requireAdmin, removeOrder), as (router, method, path, place, arguments)."""
-    found = []
-    for m in _CHAIN.finditer(source):
-        link = _LINK.match(source, m.end())
-        while link:
-            call = shapes._balanced(source, link.end())
-            if not call:
-                break
-            if link.group(1) != "all":
-                found.append((m.group(1), link.group(1).upper(), m.group(3), link.end(), call))
-            link = _LINK.match(source, link.end() + len(call))
-    return found
-
-
 # ── Next.js: the address is the place of the file ─────────────────────────────
 
-_IN_APP = re.compile(r"(?:^|/)app/(?:(?P<path>.+)/)?route\.[cm]?[jt]sx?$")
+_IN_APP = re.compile(r"(?:^|/)(?:(?:apps|packages|projects|services|sites)/app/(?=(?:src/)?app/)|app/(?=src/app/))?(?:src/)?app/(?:(?P<path>.+)/)?route\.[cm]?[jt]sx?$")
 _IN_PAGES = re.compile(r"(?:^|/)pages/(?P<path>api(?:/.+)?)\.[cm]?[jt]sx?$")
 _ANY_METHOD = "|".join(METHODS)
 _HANDLES = re.compile(r"\bexport\s+(?:(?:async\s+)?function\s*\*?\s*(?P<function>" + _ANY_METHOD + r")\b|(?:const|let|var)\s+(?P<value>" + _ANY_METHOD + r")\b)")
 _TOGETHER = re.compile(r"\bexport\s+(?:const|let|var)\s*\{(?P<taken>[^}]*)\}\s*=|\bexport\s*\{(?P<listed>[^}]*)\}")
 _NAMED_ELSEWHERE = re.compile(r"\s*(?::[^=;\n]{0,200})?=\s*(" + _NAME + r")\s*(?=[;\n]|\Z)")
-_ASKS_METHOD = re.compile(r"\bmethod\b\s*(?:\)|!?={2,3})?\s*\{?\s*(?:case\s*)?['\"](" + _ANY_METHOD + r")['\"]|\bcase\s*['\"](" + _ANY_METHOD + r")['\"]")
+_ASKS_METHOD = re.compile(r"\bmethod\b\s*(?:(?:\)|!?={2,3})\s*)?(?:\{\s*)?(?:case\s*)?['\"](" + _ANY_METHOD + r")['\"]|\bcase\s*['\"](" + _ANY_METHOD + r")['\"]")
+
+
+# res.status(405), res.setHeader('Allow', ...): what a handler says to a method that it does not know.
+_REFUSES_OTHERS = re.compile(r"\b405\b|method[\s_-]*not[\s_-]*allowed|['\"]Allow['\"]", re.IGNORECASE)
 
 
 def next_address(file: str) -> str:
@@ -642,10 +888,95 @@ def next_address(file: str) -> str:
     return "/" + "/".join(parts)
 
 
+_IS_A_PAGE = re.compile(r"(?:^|/)app/(?:.+/)?(?P<kind>page|sitemap|robots|manifest)(?=\.[cm]?[jt]sx?$)")
+_MADE_FILES = {"sitemap": "sitemap.xml", "robots": "robots.txt", "manifest": "manifest.webmanifest"}
+
+
+def pages(files: Iterable[str]) -> Dict[str, str]:
+    """What Next.js answers with something else than data: /orders with app/orders/page.tsx, and /sitemap.xml with app/sitemap.ts.
+    Each address with the file of the page, and with "" when a file is what one expects there."""
+    found = {}
+    for file in files:
+        m = _IS_A_PAGE.search(file)
+        address = next_address(file[:m.start("kind")] + "route.ts") if m else ""
+        if m and address:
+            found[join(address, _MADE_FILES.get(m.group("kind"), ""))] = "" if m.group("kind") in _MADE_FILES else file
+    return found
+
+
+_ENDINGS = re.compile(r"\bpageExtensions\s*:\s*\[([^\]]*)\]")
+
+
+def page_of(file: str, modules: Modules) -> str:
+    """A file as Next.js would call it without pageExtensions: pages/api/orders.api.ts is pages/api/orders.ts when the settings
+    say ['page.tsx', 'api.ts']. "" when it is no page then."""
+    endings = next((endings for folder, endings in modules.endings if not folder or file.startswith(folder + "/")), [])
+    ending = next((ending for ending in sorted(endings, key=len, reverse=True) if file.endswith("." + ending)), None)
+    return file if not endings else "" if ending is None else file[:-len(ending)] + ending.rpartition(".")[2]
+
+
+_NEXT_SETTINGS = re.compile(r"(?:^|/)next\.config\.[cm]?[jt]s$")
+_SENDS_ON = re.compile(r"\bsource\s*:\s*(['\"`])(/[^'\"`\n]*)\1\s*,\s*destination\s*:")
+_BASE_PATH = re.compile(r"\bbasePath\s*:\s*(['\"`])(/[^'\"`\n]+)\1")
+
+
+def sent_on(modules: Modules) -> Dict[str, str]:
+    """The addresses that a next.config sends to something else when no route answers them: {'/api/v1': 'a rewrite in `next.config.js`'}."""
+    return {re.split(r"[:(]", m.group(2))[0].rstrip("/") or "/": f"a rewrite in `{file}`" for file, source in modules.sources.items()
+            if _NEXT_SETTINGS.search(file) for m in _SENDS_ON.finditer(source)}
+
+
+def base_paths(modules: Modules) -> List[str]:
+    """What Next.js puts in front of every address of an application: basePath: '/shop'."""
+    return [m.group(2).rstrip("/") for file, source in modules.sources.items() if _NEXT_SETTINGS.search(file) for m in _BASE_PATH.finditer(source)]
+
+
+_BUILD_SETTINGS = re.compile(r"(?:^|/)(?:vite|vue|nuxt|webpack|craco|rsbuild|rspack|svelte)\.config\.[cm]?[jt]s$")
+_PROXY = re.compile(r"\bproxy\s*:\s*(?=\{)")
+_PROXY_MADE = re.compile(r"\b(?:createProxyMiddleware|proxy)\s*\(\s*(['\"`])(/[^'\"`\n]*)\1|\bpathFilter\s*:\s*(['\"`])(/[^'\"`\n]*)\3"
+                         r"|\.\s*use\(\s*(['\"`])(/[^'\"`\n]*)\5\s*,\s*(?:createProxyMiddleware|proxy)\s*\(")
+
+
+def proxied(modules: Modules) -> Dict[str, str]:
+    """The addresses that a server for development hands to another server: {'/backend': 'a proxy in `vite.config.ts`'}."""
+    found = {}
+    for file, source in modules.sources.items():
+        fronts = []
+        if _BUILD_SETTINGS.search(file):
+            for m in _PROXY.finditer(source):
+                keys = [re.match(r"\s*(['\"`])\^?(/[^'\"`\n]*)\1\s*:", part) for part in shapes._split_top(shapes._balanced(source, m.end())[1:-1], ",")]
+                fronts += [key.group(2) for key in keys if key]
+        elif _WHILE_DEVELOPING.search(file):
+            fronts = [m.group(2) or m.group(4) or m.group(6) for m in _PROXY_MADE.finditer(source)]
+        found.update({re.split(r"[*(\[.]", front)[0].rstrip("/") or "/": f"a proxy in `{file}`" for front in fronts})
+    return found
+
+
 class Handler(NamedTuple):
     method: str        # "" for one that answers every method
     line: int
     code: str          # "" when it is not in this application: export const { GET, POST } = handlers
+    named: str = ""    # what stands for it when it is no function in place: removeOrder, withUser(async (request) => {...})
+    made_in: str = ""  # the file and the line of that
+    made_at: int = 0
+
+
+_IS_GIVEN = re.compile(r"\s*(?::[^=;\n]{0,200})?=(?![=>])\s*")
+_WRAPS = re.compile(r"(?!async\b|function\b)" + _DOTTED + r"\s*(?:<[^()<>]{0,200}>\s*)?\(")
+
+
+def _wrapped(source: str, at: int) -> str:
+    """The expression that a name is given at this place when something stands around the function: withUser(async (request) => {...})."""
+    given = _IS_GIVEN.match(source, at)
+    return expression_from(source, given.end()).strip() if given and _WRAPS.match(source, given.end()) else ""
+
+
+def _made_elsewhere(method: str, line: int, made: Optional[Key], modules: Modules) -> Handler:
+    """A handler that a route file only names, or hands on from another file."""
+    at = modules.place(*made) if made else None
+    if made is None or at is None:
+        return Handler(method, line, "")
+    return Handler(method, line, modules.code(made), _wrapped(modules.sources[made[0]], at) or made[1], made[0], modules.line(made))
 
 
 def next_handlers(file: str, modules: Modules) -> List[Handler]:
@@ -653,18 +984,28 @@ def next_handlers(file: str, modules: Modules) -> List[Handler]:
     source, found = modules.sources[file], {}
     for m in _HANDLES.finditer(source):
         method, named = m.group("function") or m.group("value"), _NAMED_ELSEWHERE.match(source, m.end()) if m.group("value") else None
-        code = modules.code(modules.inside(file, named.group(1))) if named else _code_from(source, m.end())
-        found[method] = Handler(method, _line(source, m.start()), code)
+        line = _line(source, m.start())
+        wrapped = _wrapped(source, m.end()) if m.group("value") else ""
+        found[method] = _made_elsewhere(method, line, modules.inside(file, named.group(1)), modules) if named else Handler(
+            method, line, _code_from(source, m.end()), wrapped, file if wrapped else "", line if wrapped else 0)
     for m in _TOGETHER.finditer(source):                          # export { handler as GET, handler as POST }
         for given, outside in _pairs(m.group("taken") or m.group("listed") or ""):
             method = given if m.group("taken") else outside
             if method in METHODS and method not in found:
-                made = None if m.group("taken") else modules.outside(file, method)
-                found[method] = Handler(method, _line(source, m.start()), modules.code(made))
+                found[method] = _made_elsewhere(method, _line(source, m.start()), None if m.group("taken") else modules.outside(file, method), modules)
+    if any(given == "*" for given, _, _ in modules.passed_on(file)):
+        for method in METHODS:
+            made = modules.outside(file, method) if method not in found else None
+            if made and made[0] != file and modules.place(*made) is not None:
+                found[method] = _made_elsewhere(method, 1, made, modules)
     default = re.search(r"\bexport\s+default\b|\bmodule\.exports\s*=", source)
-    if _IN_PAGES.search(file) and not found and default:          # one function for every method, and it looks which one it is
+    page = re.search(r"(?:\breturn|=>)\s*\(?\s*<[A-Za-z>]", source) and not re.search(r"\b(?:res|Response|NextApiRequest)\b", source)
+    if _IN_PAGES.search(file) and not found and default and not page:      # one function for every method, and it looks which one it is
         asked = list(dict.fromkeys(a or b for a, b in _ASKS_METHOD.findall(source)))
-        return [Handler(method, _line(source, default.start()), source) for method in asked or [""]]
+        rest = [] if asked and _REFUSES_OTHERS.search(source) else [""]
+        line = _line(source, default.start())
+        given = expression_from(source, default.end()).strip() if _WRAPS.match(source, re.compile(r"\s*").match(source, default.end()).end()) else ""      # type: ignore[union-attr]
+        return [Handler(method, line, source, given, file if given else "", line if given else 0) for method in asked + rest]
     return list(found.values())
 
 
@@ -682,23 +1023,14 @@ class Gate(NamedTuple):
 
 def _fits(pattern: str, address: str) -> bool:
     """Whether a matcher of Next.js covers an address: /dashboard/:path*, or /((?!api|_next).*) for all but those. True when it can't be read."""
+    if len(pattern) > 400 or len(address) > 400 or re.search(r"[*+}]\s*\)+\s*[*+{]", pattern):       # ((a+)+) may run for hours
+        return True
     pattern = re.sub(r"/:\w+\*", "(?:/.*)?", pattern)
     pattern = re.sub(r":\w+(\+|\?)?", lambda m: ".+" if m.group(1) == "+" else "[^/]+", pattern)
     try:
         return re.fullmatch(pattern, address) is not None
     except re.error:
         return True
-
-
-def gate_of(file: str, source: str, index: js_data_access.FunctionIndex) -> Optional[Gate]:
-    if not re.search(r"(?:^|/)(?:middleware|proxy)\.[cm]?[jt]s$", file) or not re.search(
-            r"['\"](?:next/|next-auth|next-intl|@clerk/nextjs|@/auth|\./auth)|\bNextResponse\b", source):
-        return None
-    if not checks_inside(source, index, depth=1) and not re.search(r"\bexport\s*\{[^}]*\bauth\b[^}]*\}|\bclerkMiddleware\b|\bwithAuth\b", source):
-        return None
-    matcher = re.search(r"\bmatcher\s*:\s*", source)
-    given = source[matcher.end():_expression_end(source, matcher.end())] if matcher else ""
-    return Gate(file, tuple(text for _, text in shapes._ONE_TEXT.findall(given) if text.startswith("/")))
 
 
 def server_actions(source: str) -> int:
@@ -711,9 +1043,10 @@ def server_actions(source: str) -> int:
 
 # ── Prisma: the tables ────────────────────────────────────────────────────────
 
-_MODEL = re.compile(r"^[ \t]*(?:model|view)[ \t]+(\w+)[ \t]*\{(.*?)^[ \t]*\}", re.MULTILINE | re.DOTALL)
+_MODEL = re.compile(r"^[ \t]*(?:model|view)[ \t]+(\w+)[ \t]*\{", re.MULTILINE)
+_MODEL_ENDS = re.compile(r"^[ \t]*\}", re.MULTILINE)
 _FIELD = re.compile(r"^[ \t]*(\w+)[ \t]+(\w+)(?:\([^)\n]*\))?(\[\])?(\?)?(.*)$", re.MULTILINE)
-_RELATION = re.compile(r"@relation\([^)]*\bfields\s*:\s*\[([^\]]*)\]")
+_RELATION = re.compile(r"@relation\([^()]{0,400}\bfields\s*:\s*\[([^\]]{0,400})\]")
 
 
 class Field(NamedTuple):
@@ -733,8 +1066,17 @@ class PrismaModel(NamedTuple):
     keyed: bool               # by several columns together
 
 
+def _blocks(source: str) -> Iterator[Tuple[str, int, str]]:
+    """Every model and view of a schema.prisma: its name, where that stands, and what is between its brackets."""
+    ends = [m.start() for m in _MODEL_ENDS.finditer(source)]
+    for m in _MODEL.finditer(source):
+        end = next(iter(ends[bisect.bisect_left(ends, m.end()):][:1]), None)
+        if end is not None:
+            yield m.group(1), m.start(1), source[m.end():end]
+
+
 def prisma_names(source: str) -> Set[str]:
-    return {m.group(1) for m in _MODEL.finditer(source)}
+    return {name for name, _, _ in _blocks(source)}
 
 
 def prisma_models(source: str, names: Iterable[str] = ()) -> List[PrismaModel]:
@@ -742,8 +1084,8 @@ def prisma_models(source: str, names: Iterable[str] = ()) -> List[PrismaModel]:
     source = re.sub(r"(?<!:)//[^\n]*", "", source)
     known = prisma_names(source) | set(names)
     models = []
-    for m in _MODEL.finditer(source):
-        fields, refers = list(_FIELD.finditer(m.group(2))), {}
+    for model, at, block in _blocks(source):
+        fields, refers = list(_FIELD.finditer(block)), {}
         for f in fields:
             relation = _RELATION.search(f.group(5))
             if relation:
@@ -756,9 +1098,9 @@ def prisma_models(source: str, names: Iterable[str] = ()) -> List[PrismaModel]:
             mapped = re.search(r"(?<!@)@map\(\s*(?:name\s*:\s*)?\"([^\"]+)\"", more)
             columns.append(Field(name, mapped.group(1) if mapped else name, bool(re.search(r"(?<!@)@id\b", more)),
                                  bool(f.group(4)), bool(re.search(r"(?<!@)@unique\b", more)), refers.get(name, "")))
-        table = re.search(r"@@map\(\s*(?:name\s*:\s*)?\"([^\"]+)\"", m.group(2))
-        models.append(PrismaModel(m.group(1), table.group(1) if table else m.group(1), _line(source, m.start(1)), columns,
-                                  bool(re.search(r"@@(?:id|unique)\(", m.group(2)))))
+        table = re.search(r"@@map\(\s*(?:name\s*:\s*)?\"([^\"]+)\"", block)
+        models.append(PrismaModel(model, table.group(1) if table else model, _line(source, at), columns,
+                                  bool(re.search(r"@@(?:id|unique)\(", block))))
     return models
 
 
@@ -789,6 +1131,11 @@ class Ways(NamedTuple):
     objects: Dict[str, Tuple[str, bool]]      # api of api.get('/orders') → what it puts in front, and whether post() takes the body itself
     passing_on: List[range]                   # requests inside such functions, which are read where the function is called
     within: List[range]                       # the code of such functions
+    helpers: Dict[str, Helper] = {}           # all of them by their name, also those that are only handed on: useSWR(key, fetcher)
+
+
+# options.method = 'POST': what is given at the call is not what is sent.
+_SETS_METHOD = re.compile(r"\.\s*method\s*=(?!=)|(?<![\w$.])method\s*=(?!=)")
 
 
 class _Function(NamedTuple):
@@ -797,6 +1144,7 @@ class _Function(NamedTuple):
     arguments: List[Tuple[str, Set[str]]]     # the name of each, and the names inside one like { method, body }
     body: int
     code: str                                 # from `body` on
+    head: str = ""                            # its arguments as they stand there
 
 
 _FETCH = Helper(0, "", options=1)
@@ -804,6 +1152,7 @@ _FUNCTION = re.compile(r"(?<![\w$.])(?:async\s+)?function\s*\*?\s*(?P<name>" + _
                        r"|(?<![\w$.])(?:const|let|var)\s+(?P<value>" + _NAME + r")\s*(?::[^=;]{0,200}?)?=\s*(?:async\s*)?(?:function\s*)?(?:<[^()]{0,300}?>\s*)?(?=\()"
                        r"|^[ \t]*(?:(?:public|private|protected|static|async)\s+)*(?P<part>" + _NAME + r")\s*(?:<[^()\n]{0,300}?>)?\s*(?=\([^()\n]*(?:\([^()\n]*\)[^()\n]*)*\)\s*(?::[^{;\n]+)?\{)",
                        re.MULTILINE)
+_FETCH_MADE = re.compile(r"(?<![\w$.])(?:const|let|var)\s+(" + _NAME + r")\s*(?::[^=;]{0,120})?=\s*(?:ofetch|\$fetch)\s*\.\s*create\s*(?=\()")
 _NO_FUNCTION = {"if", "for", "while", "switch", "catch", "function", "return", "constructor", "with", "fetch"}
 _PART = re.compile(r"(?:^|[,{;}\n])\s*(?:(?:public|static|async)\s+)*(?P<name>get|post|put|patch|delete)\s*(?::\s*(?:async\s*)?(?:function\b\s*)?)?(?:<[^()]{0,200}?>\s*)?(?=\()")
 _OBJECT = re.compile(r"(?<![\w$.])(?:const|let|var)\s+(" + _NAME + r")\s*(?::[^=;]{0,200}?)?=\s*(?:Object\.freeze\(\s*)?(?=\{)")
@@ -821,7 +1170,7 @@ def _function_at(source: str, name: str, at: int) -> Optional[_Function]:
         plain = re.match(r"\s*(?:\.\.\.)?(" + _NAME + ")", part)
         inside = set(re.findall(_NAME, part)) if part.strip().startswith("{") else set()
         arguments.append((plain.group(1) if plain else "", inside))
-    return _Function(name, at, arguments, at + len(given), code)
+    return _Function(name, at, arguments, at + len(given), code, given)
 
 
 def _behind_types(source: str, at: int) -> int:
@@ -838,10 +1187,15 @@ def _behind_types(source: str, at: int) -> int:
     return at if source[at:at + 1] == "(" else -1
 
 
+_A_NAME = re.compile(r"(?<![\w$.])(?:(?:this|window|globalThis)\.)?(" + _NAME + ")")
+
+
 def _calls(source: str, names: Iterable[str]) -> List[Tuple[str, int, int, List[str]]]:
     """The calls of these functions, as (name, place, where the bracket opens, arguments)."""
-    found = []
-    for m in re.finditer(r"(?<![\w$.])(?:(?:this|window|globalThis)\.)?(" + "|".join(sorted(map(re.escape, names), key=len, reverse=True)) + r")(?![\w$])", source):
+    found, names = [], set(names)
+    for m in _A_NAME.finditer(source):
+        if m.group(1) not in names:
+            continue
         paren = _behind_types(source, m.end())
         if paren >= 0:
             found.append((m.group(1), m.start(), paren, shapes.arguments_of(source, paren)))
@@ -859,8 +1213,8 @@ def _front_of(expression: str, names: List[str]) -> Optional[Tuple[int, str]]:
     """Which argument an address ends with, and what stands in front of it: `${API}${path}` is (path, ${API}).
     None when the address is made of something else, as `/orders/${id}/items` and `/orders?status=${status}` are."""
     expression = expression.strip()
-    if expression in names:
-        return names.index(expression), ""
+    if re.sub(r"^\.\.\.", "", expression) in names:
+        return names.index(re.sub(r"^\.\.\.", "", expression)), ""
     if re.search(r"\s\?\s", expression):                          # path.startsWith('http') ? path : `${API}${path}`
         found = [front for part in re.split(r"\s+[?:]\s+", expression)[1:] for front in [_front_of(part, names)] if front]
         return max(found, key=lambda front: len(front[1]), default=None)
@@ -908,12 +1262,18 @@ def _with_options(function: _Function, inner: Helper, given: List[str], front: T
     def argument(name: str) -> int:
         return names.index(name) if name in names else next((i for i, (_, inside) in enumerate(function.arguments) if name in inside), -1)
 
-    if inner.always:
+    if inner.always and inner.options < 0:
         return helper._replace(always=inner.always)
+    if given[inner.url].startswith("..."):                        # (...args) => fetch(...args)
+        return helper._replace(options=helper.url + 1)
     if inner.method >= 0:
         asked = given[inner.method] if len(given) > inner.method else ""
     else:
-        options = _meaning(function.code, given[inner.options]) if len(given) > inner.options else ""
+        said = given[inner.options] if len(given) > inner.options else ""
+        options = _meaning(function.code, said)
+        if _SETS_METHOD.search(function.code) or re.fullmatch(_NAME, said) and re.search(
+                r"(?<![\w$.])(?<!const )(?<!let )(?<!var )" + re.escape(said) + r"\s*=(?![=>])", function.code):
+            return helper                                         # if (body) options.method = 'POST': it depends on the call
         if options in names:
             return helper._replace(options=names.index(options))
         literal = options if options.startswith("{") else ""
@@ -923,12 +1283,19 @@ def _with_options(function: _Function, inner: Helper, given: List[str], front: T
             return helper._replace(options=names.index(spread)) if spread else helper if "..." in options or options and not literal \
                 else helper._replace(always="GET")
     text = shapes._ONE_TEXT.fullmatch(asked)
-    if text:
-        return helper._replace(always=text.group(2).upper())
+    if text:                                                      # { method: 'POST', ...options }: unless the call says otherwise
+        spread = next((name for name in re.findall(r"\.\.\.\s*\(?(" + _NAME + ")", options[options.find(asked):]) if name in names), "") \
+            if inner.method < 0 else ""
+        return helper._replace(always=text.group(2).upper(), options=names.index(spread) if spread else -1)
     if asked in names:
         return helper._replace(method=names.index(asked))
-    first = next((i for name in re.findall(_NAME, asked) for i in [argument(name)] if i >= 0), -1)      # options.method ?? 'GET'
-    return helper._replace(options=first)
+    # options.method ?? 'GET', and method of { method = 'GET', body }. Of anything else nobody can tell the method.
+    plain = re.fullmatch(r"(" + _NAME + r")(?:\s*\??\.\s*method)?\s*(?:(?:\?\?|\|\|)\s*(['\"`])GET\2)?", asked, re.IGNORECASE)
+    first = argument(plain.group(1)) if plain else -1
+    if first < 0 or plain.group(1) in names and "method" not in asked:
+        return helper
+    given = re.search(r"(?<![\w$.])method\s*(?::\s*" + _NAME + r"\s*)?=\s*(['\"`])(\w+)\1", function.head)
+    return helper if given and given.group(2).upper() != "GET" or _SETS_METHOD.search(function.code) else helper._replace(options=first)
 
 
 def _method_asked(helper: Helper, given: List[str]) -> str:
@@ -937,7 +1304,9 @@ def _method_asked(helper: Helper, given: List[str]) -> str:
         text = shapes._ONE_TEXT.fullmatch(given[helper.method]) if len(given) > helper.method else None
         return text.group(2).upper() if text and text.group(2).isalpha() else ""
     if helper.options >= 0:
-        return shapes.method_of(given[helper.options] if len(given) > helper.options else "").upper()
+        options = given[helper.options] if len(given) > helper.options else ""
+        said = shapes.method_of(options).upper()
+        return helper.always if helper.always and said == "GET" and not shapes.option(options, "method") else said
     return helper.always
 
 
@@ -962,6 +1331,15 @@ class _Helpers:
         self.places: Dict[Key, Tuple[List[range], _Function]] = {}
         self.through: Dict[Key, Set[Key]] = {}                    # the helpers that each of them calls
         self.here: Dict[str, Dict[str, Key]] = {file: {} for file in modules.sources}
+        for file, source in modules.sources.items():
+            for m in _FETCH_MADE.finditer(source):                # const api = ofetch.create({ baseURL: '/rest' })
+                base = shapes.option((shapes.arguments_of(source, m.end()) or ["{}"])[0], "baseURL")
+                known = {**settings(source), **modules.texts(file)}
+                front = "" if base is None else _spelled(base, known) or "${" + re.split(r"\s*(?:\|\||\?\?)", base)[0].strip("`!") + "}"
+                self.made[file, m.group(1)] = Helper(0, front, options=1)
+                self.places[file, m.group(1)] = [], _Function(m.group(1), m.end(), [], m.end(), "")
+                self.through[file, m.group(1)] = set()
+                self.here[file][m.group(1)] = (file, m.group(1))
         for _ in range(3):
             before = len(self.made)
             for file in modules.sources:
@@ -990,7 +1368,8 @@ class _Helpers:
             if (file, function.name) not in self.made and any(name in function.code for name in known):
                 helper, places = _passes_on(function, known)
                 if helper:
-                    self.made[file, function.name] = helper._replace(front=_filled_in(helper.front, self.modules.texts(file)))
+                    known_here = {**settings(source), **self.modules.texts(file)}
+                    self.made[file, function.name] = helper._replace(front=_filled_in(helper.front, known_here))
                     self.places[file, function.name] = places, function
                     self.through[file, function.name] = self.called_in(file, function.code) - {(file, function.name)}
 
@@ -1046,9 +1425,10 @@ def _object_sent(file: str, source: str, at: int, known: Dict[str, Helper], modu
         return None
     post = parts.get("post") or parts.get("put") or parts.get("patch")
     body = post.arguments[1][0] if post and len(post.arguments) > 1 else ""
-    sends = bool(body) and re.search(r"JSON\.stringify\(\s*" + re.escape(body) + r"\b|\bbody\s*:\s*" + re.escape(body) + r"\b|\{[^{}]*\b" + re.escape(body)
-                                     + r"\b[^{}]*\}", post.code) is not None
-    return _filled_in(helper.front, modules.texts(file)), sends
+    named = re.escape(body)
+    sends = bool(body) and re.search(r"JSON\.stringify\(\s*" + named + r"\s*[,)]|[{,]\s*(?:(?:body|json|data)\s*:\s*)?" + named + r"\s*[,}]", post.code) is not None \
+        and not re.search(r"\.\.\.\s*\(?" + named + r"(?![\w$])", post.code)      # { ...options }, { ...body, tenant }: the call does not say it all
+    return _filled_in(helper.front, {**settings(source), **modules.texts(file)}), sends
 
 
 def ways(modules: Modules) -> Dict[str, Ways]:
@@ -1069,7 +1449,14 @@ def ways(modules: Modules) -> Dict[str, Ways]:
                     into[m.group(1)] = sent
                     bodies[file].append(range(m.end(), _ends(source).get(m.end(), m.end())))
                     used |= helpers.called_in(file, shapes._balanced(source, m.end()))
-        own[file].update({m.group(1): classes[m.group(2)] for m in _MADE_OF.finditer(source) if m.group(2) in classes})
+        for m in _MADE_OF.finditer(source):                       # new ApiClient(process.env.ORDERS_URL): each has a server of its own
+            if m.group(2) in classes:
+                front, sends = classes[m.group(2)]
+                asked = (shapes.arguments_of(source, m.end() - 1) or [""])[0]
+                text = shapes._ONE_TEXT.fullmatch(asked)
+                named = text.group(2) if text else "${" + re.split(r"\s*(?:\|\||\?\?)", asked)[0].strip("!") + "}" if asked else ""
+                own[file][m.group(1)] = re.sub(r"^\$\{this\.[^}]*\}", lambda _: named, front) if named else front, sends
+    handed_on = {file: helpers.known(file) for file in modules.sources if "useSWR" in modules.sources[file]}
     helpers.keep(used)
     found = {}
     for file in modules.sources:
@@ -1082,5 +1469,23 @@ def ways(modules: Modules) -> Dict[str, Ways]:
                 objects[name] = own[made[0]][made[1]]
         mine = [helpers.places[key] for key in helpers.made if key[0] == file]
         found[file] = Ways(sent, objects, [place for places, _ in mine for place in places],
-                           [range(f.at, f.body + len(f.code)) for _, f in mine] + bodies[file])
+                           [range(f.at, f.body + len(f.code)) for _, f in mine] + bodies[file], handed_on.get(file, {}))
     return found
+
+
+def fetched_by(fetcher: str, known: Dict[str, Helper]) -> Optional[str]:
+    """What the fetcher of useSWR puts in front of its key, "${fetcher}" when the source does not show it, and None when
+    the key is no address but a name for the cache: useSWR('/cart', () => getCart(id))."""
+    unknown = "${fetcher}"
+    if fetcher in known:
+        return known[fetcher].front
+    fetcher = re.sub(r"^((?:async\s+)?)(" + _NAME + r")(?=\s*=>)", r"\1(\2)", fetcher)
+    head = re.match(r"(?:async\s*)?(?:function\s*\w*\s*)?(?=\()", fetcher)
+    function = _function_at(fetcher, "fetcher", head.end()) if head else None
+    if function is None:
+        return unknown
+    names = [name for name, inside in function.arguments for name in (name, *inside) if name]
+    if not any(re.search(r"(?<![\w$.])" + re.escape(name) + r"(?![\w$])", function.code) for name in names):
+        return None
+    helper = _passes_on(function, known)[0]
+    return helper.front if helper else unknown

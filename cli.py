@@ -969,6 +969,15 @@ def _read_links(path, requirements):
     return links, notes
 
 
+def _write(path: str, text: str) -> None:
+    """Write a file that the user asked for. A folder that is missing must not end like an audit that found a fault."""
+    try:
+        Path(path).write_text(text, encoding='utf-8')
+    except OSError as exc:
+        print(f"❌ Cannot write {path}: {exc.strerror or exc}")
+        sys.exit(2)
+
+
 def cmd_audit(args):
     """Application audit: do the frontend, backend, API spec and database agree?"""
     import app_audit
@@ -990,7 +999,7 @@ def cmd_audit(args):
         import finding_tests
 
         text, count, untested = finding_tests.generate(report.findings)
-        Path(args.tests_out).write_text(text, encoding='utf-8')
+        _write(args.tests_out, text)
         print(f"{count} test(s) written from the findings → {args.tests_out}; "
               f"{len(untested)} finding(s) cannot be settled by a request.", file=sys.stderr)
         print("Run them against a TEST environment only. A failing test means the fault is real.", file=sys.stderr)
@@ -1011,9 +1020,9 @@ def cmd_audit(args):
                 print("Not saved: this audit did not examine all that the baseline did. If that is intended, "
                       "save a new baseline without --baseline.", file=sys.stderr)
         if save:
-            Path(save).write_text(audit_diff.to_json(report), encoding='utf-8')
+            _write(save, audit_diff.to_json(report))
     if args.output:
-        Path(args.output).write_text(markdown, encoding='utf-8')
+        _write(args.output, markdown)
         print(f"Report → {args.output}")
     else:
         print(markdown)
@@ -1075,11 +1084,10 @@ def cmd_full_report(args):
                                url=args.url or "", browser_problem=silent)
     markdown = full_report.render_markdown(report)
     if args.html:
-        Path(args.html).write_text(full_report.to_html(markdown, f"Application audit report: {report.app_name}"),
-                                   encoding='utf-8')
+        _write(args.html, full_report.to_html(markdown, f"Application audit report: {report.app_name}"))
         print(f"HTML report → {args.html}")
     if args.output:
-        Path(args.output).write_text(markdown, encoding='utf-8')
+        _write(args.output, markdown)
         print(f"Report → {args.output}")
     elif not args.html:
         print(markdown)
@@ -2037,7 +2045,7 @@ Examples:
         'audit',
         help='Check that the frontend, backend, API spec and database of an application agree',
         epilog='Exit code: 0 nothing is wrong now; 1 something is; 2 the audit did not start; 3 nothing was found '
-               'wrong, but part of the source could not be read.'
+               'wrong, but part of the source could not be read, or no backend route was found in it.'
     )
     audit_parser.add_argument('path', help='Root directory of the application source')
     audit_parser.add_argument('--output', '-o', help='Write the Markdown report to this file')

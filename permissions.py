@@ -182,9 +182,9 @@ def compare(model: app_audit.AppModel, policy: Policy) -> List[app_audit.Finding
             where = app_audit._where(route)
             seen = shown(route, policy.roles)
             if ANONYMOUS not in rule.allow and not seen.signed_in:
-                add("wrong_now", f"{name} must refuse a caller who is not signed in, but the code shows no access check",
-                    f"Allowed: {', '.join(rule.allow) or 'nobody'}. No dependency, decorator or middleware on "
-                    "this route looks like an access check.", where, check="refuses_anonymous",
+                group, why = app_audit.how_sure(model, route)
+                add(group, f"{name} must refuse a caller who is not signed in, but the code shows no access check",
+                    f"Allowed: {', '.join(rule.allow) or 'nobody'}. {why}", where, check="refuses_anonymous",
                     method=route.method, path=route.path, asked_by=_question("refuse anonymous", route),
                     relies_on=app_audit.rests_on(route))
                 continue
@@ -247,7 +247,7 @@ def table_markdown(model: app_audit.AppModel, policy: Policy) -> List[str]:
         else:
             seen = shown(route, policy.roles)
             if not seen.signed_in:
-                code = "no access check"
+                code = {"wrong_now": "no access check", "likely": "no access check seen"}.get(app_audit.how_sure(model, route)[0], "not clear")
             elif seen.on_route:
                 code = f"requires {', '.join(seen.on_route)}"
             elif seen.roles:

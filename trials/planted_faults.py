@@ -49,7 +49,7 @@ APPS = {
         "repo": "https://github.com/gothinkster/node-express-realworld-example-app",
         "commit": "30b68e1e881462b2f4164ea09ab4c4f5699c7b0b",
         "subdir": "",
-        "expected": ["likely: POST /users changes data and shows no access check"],
+        "expected": ["likely: POST /api/users changes data and shows no access check"],
     },
 }
 
@@ -87,10 +87,10 @@ PLANTS = [
      '        " ORDER BY created DESC"\n    ).fetchall()', '        f" ORDER BY {order}"\n    ).fetchall()', "SQL on"),
     ("Express: auth removed from delete article", "express", "src/app/routes/article/article.controller.ts",
      "router.delete(\n  '/articles/:slug',\n  auth.required,", "router.delete(\n  '/articles/:slug',",
-     "DELETE /articles/:slug changes data"),
+     "DELETE /api/articles/:slug changes data"),
     ("Express: auth made optional on update article", "express", "src/app/routes/article/article.controller.ts",
      "router.put(\n  '/articles/:slug',\n  auth.required,", "router.put(\n  '/articles/:slug',\n  auth.optional,",
-     "PUT /articles/:slug changes data"),
+     "PUT /api/articles/:slug changes data"),
     ("Express: owner check removed from delete article", "express", "src/app/routes/article/article.service.ts",
      "existingArticle.author.id !== id", "false", "who owns"),
 ]
