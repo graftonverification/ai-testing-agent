@@ -23,7 +23,7 @@ from typing import Dict, Iterable, Iterator, List, Optional, Set, Tuple
 MAX_DEPTH = 4
 GUARD = "(a call that looks like a permission check)"
 # Functions whose name says they decide whether the caller may proceed.
-GUARD_CALL = re.compile(r"owner|permission|authori[sz]e|allowed|can_|has_access|check_access|ensure_|forbid", re.IGNORECASE)
+GUARD_CALL = re.compile(r"owner|permission|authori[sz]e|allowed|can_|\bcan(?-i:[A-Z])|has_?access|check_?access|ensure_|forbid", re.IGNORECASE)
 
 _INTO = r"(?:INSERT(?:\s+OR\s+\w+|\s+IGNORE)?|REPLACE)\s+INTO\b"
 _CTE = r"[\"`]?(\w+)[\"`]?\s*(?:\([^()]*\)\s*)?AS\s*(?:(?:NOT\s+)?MATERIALIZED\s*)?\("      # WITH mine AS (SELECT ...)
@@ -40,15 +40,20 @@ _RUNS_SQL = {"execute", "executemany", "executescript", "text", "fetch", "fetchr
 _TOUCHES_NO_ROW = re.compile(
     r"\s*(?:BEGIN|START|COMMIT|END|ROLLBACK|SAVEPOINT|RELEASE|PRAGMA|SET|RESET|SHOW|USE|VACUUM|ANALYZE|REINDEX|LOCK|LISTEN|"
     r"NOTIFY|CREATE|ALTER|DROP|GRANT|REVOKE|COMMENT|ATTACH|DETACH|SELECT(?!.*\bFROM\b))\b", re.IGNORECASE | re.DOTALL)
-_IDENT = r"[\"`\[]?([A-Za-z_][\w]*)[\"`\]]?"
-_INSERT = re.compile(_INTO + r"\s*(?:\w+\.)?" + _IDENT + r"\s*(?:\(([^)]*)\))?", re.IGNORECASE)
-_UPDATE = re.compile(r"UPDATE\s+(?:ONLY\s+)?(?:\w+\.)?" + _IDENT + r"(?:\s+(?:AS\s+)?\w+)?\s+SET\b(.*?)(?:\bWHERE\b(.*))?$",
+# What a statement says beside its commands: 'removed from cart', -- taken from the old list
+_ASIDE = re.compile(r"'(?:[^'\\]|\\.|'')*'|--[^\n]*|/\*.*?\*/", re.DOTALL)
+_SCHEMA = r"(?:[\"`\[]?\w+[\"`\]]?\s*\.\s*)"                                # public. or "public".
+_IDENT = r"[\"`\[]?([A-Za-z_][\w$]*)[\"`\]]?"
+_INSERT = re.compile(_INTO + r"\s*" + _SCHEMA + "{0,2}" + _IDENT + r"\s*(?:\(([^)]*)\))?", re.IGNORECASE)
+_UPDATE = re.compile(r"UPDATE\s+(?:ONLY\s+)?" + _SCHEMA + "{0,2}" + _IDENT + r"(?:\s+(?:AS\s+)?\w+)?\s+SET\b(.*?)(?:\bWHERE\b(.*))?$",
                      re.IGNORECASE | re.DOTALL)
-_DELETE = re.compile(r"DELETE\s+FROM\s+(?:\w+\.)?" + _IDENT + r"(?:.*?\bWHERE\b(.*))?$", re.IGNORECASE | re.DOTALL)
-_FROM = re.compile(r"\b(?:FROM|JOIN)\s+(?:\w+\.)?" + _IDENT, re.IGNORECASE)
+_DELETE = re.compile(r"DELETE\s+FROM\s+(?:ONLY\s+)?" + _SCHEMA + "{0,2}" + _IDENT + r"(?:.*?\bWHERE\b(.*))?$", re.IGNORECASE | re.DOTALL)
 _WHERE = re.compile(r"\bWHERE\b(.*?)(?:\bGROUP\s+BY\b|\bORDER\s+BY\b|\bLIMIT\b|\bRETURNING\b|$)", re.IGNORECASE | re.DOTALL)
-_COMPARED = re.compile(r"(?:\b\w+\.)?\b([A-Za-z_]\w*)\s*(?:=|!=|<>|<=|>=|<|>|\bIN\b|\bLIKE\b|\bIS\b|\bBETWEEN\b)", re.IGNORECASE)
-_SQL_WORDS = {"and", "or", "not", "null", "true", "false", "where", "select", "from", "set", "in", "is", "like"}
+# o.user_id =, "userId" =, created_at::date >=. Not :limit >=, which is a value.
+_COMPARED = re.compile(r"(?<![\w.:@$\"`])" + _SCHEMA + "{0,3}" + _IDENT + r"(?:::\w+)?\s*(?:=|!=|<>|<=|>=|<|>|(?:\bNOT\s+)?\b(?:IN|I?LIKE|IS|BETWEEN)\b)", re.IGNORECASE)
+# Words that stand where a column may stand: commands, values, and what a database adds to every row by itself.
+_SQL_WORDS = set("and or not null true false where select from set in is like case when then else end any all some exists between by having on as "
+                 "current_date current_time current_timestamp localtime localtimestamp nocase binary ctid xmin xmax oid rowid rownum".split())
 
 # Calls that run a statement, and the ORM's own words for building one: db.execute(select(Item)).
 _RUNS_STATEMENT = _RUNS_SQL - {"text", "fetch", "raw"}
@@ -148,11 +153,67 @@ def _parts_of_with(flat: str) -> Tuple[Set[str], List[str]]:
     return names, statements + [flat[at:]]
 
 
+_WORD_OF_SQL = re.compile(r"\"[^\"]*\"|`[^`]*`|\[\w+\]|[A-Za-z_][\w$]*|\d[\w.]*|\S")
+_TAKES_FROM = {"EXTRACT", "TRIM", "SUBSTRING", "OVERLAY"}         # EXTRACT(MONTH FROM created_at): no table stands there
+_ENDS_TABLES = {"WHERE", "GROUP", "ORDER", "HAVING", "LIMIT", "OFFSET", "FETCH", "FOR", "WINDOW", "UNION", "INTERSECT", "EXCEPT", "SET", "SELECT", "RETURNING"}
+# Schemas of the database itself and of the platform it runs on. Their tables keep the name of the schema: auth.users.
+_OWN_SCHEMAS = {"information_schema", "pg_catalog", "performance_schema", "mysql", "sys", "auth", "storage", "cron", "vault"}
+
+
+def _table_at(words: List[str], at: int) -> Tuple[str, int]:
+    """The table that is named here and where the words go on. "" for a query in brackets and a function, such as unnest(...)."""
+    while words[at:at + 1] and words[at].upper() in ("ONLY", "LATERAL"):
+        at += 1
+    name: List[str] = []
+    while words[at:at + 1] and re.match(r"[\"`\[]?[A-Za-z_]", words[at]):
+        name.append(words[at].strip('"`[]'))
+        at += 1
+        if words[at:at + 1] != ["."]:
+            break
+        at += 1
+    if not name or words[at:at + 1] == ["("]:
+        return "", at
+    return ".".join(name[-2:] if name[-2:-1] and name[-2].lower() in _OWN_SCHEMAS else name[-1:]), at
+
+
+def _tables(flat: str) -> List[str]:
+    """What a statement reads from, in order: the tables behind FROM and JOIN, and "" for anything else that gives rows."""
+    words, found, at = _WORD_OF_SQL.findall(flat), [], 0
+    brackets = [["", ""]]                              # for each that is open: the word in front of it, and "," while a list of tables goes on in it
+    while at < len(words):
+        word, before = words[at].upper(), words[at - 1].upper() if at else ""
+        at += 1
+        if word == "(":
+            brackets.append([before, ""])
+        elif word == ")":
+            if len(brackets) > 1:
+                brackets.pop()
+        elif word in _ENDS_TABLES:
+            brackets[-1][1] = ""
+        elif word == "JOIN" or word == brackets[-1][1] or word == "USING" and words[at:at + 1] != ["("] \
+                or word == "FROM" and brackets[-1][0] not in _TAKES_FROM and before != "DISTINCT":
+            table, at = _table_at(words, at)
+            found.append(table)
+            brackets[-1][1] = ","
+    return found
+
+
+def _behind(flat: str, table: "re.Match[str]") -> str:
+    """The statement behind the name of the table that it changes, and behind the quote that ends this name."""
+    return flat[table.end(1):].lstrip("\"`]")
+
+
+def _also_read(flat: str, table: "re.Match[str]", file: str, line: int, built: bool) -> List[DataAccess]:
+    """The other tables of a statement that changes one: INSERT ... SELECT, UPDATE ... FROM, and a query in brackets."""
+    return [DataAccess("read", name, file, line, built_from_values=built, single_table=False)
+            for name in dict.fromkeys(_tables(_behind(flat, table))) if name]
+
+
 def parse_sql(text: str, file: str = "", line: int = 0, built: bool = False) -> List[DataAccess]:
     """The tables one SQL statement touches. Empty when the text is not SQL."""
     if not _IS_SQL_ANY_CASE.match(text):
         return []
-    flat = " ".join(text.split())
+    flat = " ".join(_ASIDE.sub(lambda m: "''" if m.group()[0] == "'" else " ", text).split())
     head = flat.split(None, 1)[0].upper()
     if head == "WITH":
         names, statements = _parts_of_with(flat)
@@ -162,33 +223,28 @@ def parse_sql(text: str, file: str = "", line: int = 0, built: bool = False) -> 
         m = _INSERT.search(flat)
         if not m:
             return []
-        columns = [c.strip(' "`[]') for c in (m.group(2) or "").split(",") if c.strip()]
-        out = [DataAccess("write", m.group(1), file, line, columns=columns, built_from_values=built)]
-        # INSERT ... SELECT also reads.
-        rest = flat[m.end():]
-        out += [DataAccess("read", t, file, line, built_from_values=built, single_table=False)
-                for t in _FROM.findall(rest)]
-        return out
+        columns = [c for c in (part.strip(' "`[]') for part in (m.group(2) or "").split(",")) if re.fullmatch(r"[A-Za-z_][\w$]*", c)]
+        return [DataAccess("write", m.group(1), file, line, columns=columns, built_from_values=built)] + _also_read(flat, m, file, line, built)
     if head == "UPDATE":
         m = _UPDATE.search(flat)
         if not m:
             return []
-        return [DataAccess("write", m.group(1), file, line, filters=_compared(m.group(3)),
-                           columns=_compared(m.group(2)), built_from_values=built)]
+        # UPDATE o SET ... FROM orders o: the name of the table stands behind FROM.
+        meant = re.search(r"\b(?:FROM|JOIN)\s+" + _SCHEMA + "{0,2}" + _IDENT + r"\s+(?:AS\s+)?" + re.escape(m.group(1)) + r"\b", _behind(flat, m), re.IGNORECASE)
+        return [DataAccess("write", meant.group(1) if meant else m.group(1), file, line, filters=_compared(m.group(3)),
+                           columns=_compared(m.group(2)), built_from_values=built, single_table=not _tables(_behind(flat, m)))] + _also_read(flat, m, file, line, built)
     if head == "DELETE":
         m = _DELETE.search(flat)
         if not m:
             return []
         return [DataAccess("write", m.group(1), file, line, filters=_compared(m.group(2)),
-                           built_from_values=built)]
-    tables = []
-    for t in _FROM.findall(flat):
-        if t.lower() not in _SQL_WORDS and t not in tables:
-            tables.append(t)
+                           built_from_values=built, single_table=not _tables(_behind(flat, m)))] + _also_read(flat, m, file, line, built)
+    tables = list(dict.fromkeys(_tables(flat)))
     where = _WHERE.search(flat)
     filters = _compared(where.group(1)) if where else []
-    return [DataAccess("read", t, file, line, filters=list(filters), built_from_values=built,
-                       single_table=len(tables) == 1) for t in tables]
+    renamed = {name.lower() for name in re.findall(r"\bAS\s+[\"`\[]?(\w+)", flat, re.IGNORECASE)}      # SQLite: SELECT lower(name) AS n ... WHERE n = ?
+    single = len(tables) == 1 and not any(name.lower() in renamed for name in filters)
+    return [DataAccess("read", t, file, line, filters=list(filters), built_from_values=built, single_table=single) for t in tables if t]
 
 
 def _piece(node: ast.AST) -> Optional[Tuple[str, List[ast.AST]]]:
@@ -309,18 +365,44 @@ def index_functions(trees: Iterable[Tuple[str, ast.AST]]) -> FunctionIndex:
     return index
 
 
+_ONE_ROW = {"first", "one", "one_or_none", "scalar", "scalar_one", "scalar_one_or_none", "first_or_404", "one_or_404"}
+
+
+def _row_of(call: ast.Call, assigned: Dict[str, List[ast.AST]]) -> str:
+    """The model class of the one row that a query gives: session.exec(select(Item).where(...)).first() → Item."""
+    node: ast.AST = call
+    seen = set()
+    while True:
+        if isinstance(node, ast.Call):
+            name = _last(node.func)
+            if name in ("select", "query") and node.args:
+                model = _last(node.args[0])
+                return model if len(node.args) == 1 and model[:1].isupper() else ""
+            runs = name in ("exec", "execute", "scalars", "scalar") and node.args
+            node = node.args[0] if runs else node.func
+        elif isinstance(node, (ast.Attribute, ast.Await)):
+            node = node.value
+        elif isinstance(node, ast.Name) and node.id not in seen and len(assigned.get(node.id, [])) == 1:
+            seen.add(node.id)                                    # statement = select(Item).where(...)
+            node = assigned[node.id][0]
+        else:
+            return ""
+
+
 def _model_variables(func: ast.AST) -> Dict[str, str]:
     """Variables in a function that hold a model instance: item = Item(...), item = session.get(Item, id)."""
     found: Dict[str, str] = {}
+    assigned: Dict[str, List[ast.AST]] = {}
     args = getattr(func, "args", None)
     for arg in (args.posonlyargs + args.args + args.kwonlyargs) if args else []:
         name = _last(arg.annotation) if arg.annotation is not None else ""
         if name[:1].isupper():
             found[arg.arg] = name                                # item: Item, current_user: CurrentUser
-    for node in _walk_own(func):
-        if not (isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)):
-            continue
-        value = node.value
+    given = [n for n in _walk_own(func) if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)]
+    for node in given:
+        assigned.setdefault(node.targets[0].id, []).append(node.value)
+    for node in given:
+        value = node.value.value if isinstance(node.value, ast.Await) else node.value
         if not isinstance(value, ast.Call):
             continue
         cls = ""
@@ -332,7 +414,9 @@ def _model_variables(func: ast.AST) -> Dict[str, str]:
                 cls = owner                                      # Item.model_validate(...)
             elif value.func.attr in ("get", "get_or_404", "merge") and value.args:
                 first = _last(value.args[0])
-                cls = first if first[:1].isupper() else ""       # session.get(Item, id)
+                cls = first if first[:1].isupper() else _queried(value)      # session.get(Item, id), Item.query.get(id)
+            elif value.func.attr in _ONE_ROW:
+                cls = _queried(value) or _row_of(value, assigned)
         if cls:
             found[node.targets[0].id] = cls
     return found
@@ -420,6 +504,25 @@ def _walk_own(func: ast.AST):
             stack.extend(ast.iter_child_nodes(node))
 
 
+_THE_CALLER = re.compile(r"(?:current_?)?(?:user|account|member|customer|owner|principal)|me", re.IGNORECASE)
+_NO_ROW = {"request", "req", "g", "ctx", "context", "self", "cls", "session", "state", "info", "settings", "config", "models", "schemas"}
+
+
+def _compares_the_owner(node: ast.Compare) -> bool:
+    """Whether a comparison asks whose row it is without naming a column: order.user != user, order not in user.orders, and
+    User.id == user.id of a joined table."""
+    sides = [node.left, *node.comparators]
+    owners = [s for s in sides if isinstance(s, ast.Attribute) and isinstance(s.value, ast.Name)]
+    if len(sides) != 2 or not owners:
+        return False
+    if any(s.attr in ("user", "owner", "customer", "account") and s.value.id not in _NO_ROW for s in owners) and not any(isinstance(s, ast.Constant) for s in sides):
+        return True
+    if isinstance(node.ops[0], (ast.In, ast.NotIn)):
+        return isinstance(node.left, ast.Name) and owners == [node.comparators[0]] and _THE_CALLER.fullmatch(owners[0].value.id) is not None
+    return (len(owners) == 2 and {s.attr for s in owners} == {"id"} and len({s.value.id for s in owners}) == 2
+            and all(_THE_CALLER.fullmatch(s.value.id) for s in owners))
+
+
 def handler_data(func: ast.AST, file: str, index: FunctionIndex) -> HandlerData:
     data = HandlerData()
     seen: Set[int] = set()
@@ -470,6 +573,8 @@ def handler_data(func: ast.AST, file: str, index: FunctionIndex) -> HandlerData:
                 key = child.slice
                 if isinstance(key, ast.Constant) and isinstance(key.value, str):
                     data.names.add(key.value)        # post["author_id"]
+            if isinstance(child, ast.Compare) and _compares_the_owner(child):
+                data.checked.add(GUARD)
             if isinstance(child, ast.Compare):
                 for part in ast.walk(child):
                     if isinstance(part, ast.Name):

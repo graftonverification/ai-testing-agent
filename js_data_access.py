@@ -8,9 +8,9 @@ matching brackets, follows calls to functions the project defines once, and look
 - Prisma calls        prisma.article.findMany({ where: { authorId } })
 - SQL in strings      db.query('SELECT ... FROM orders WHERE id = $1') and sql`...` templates
 
-It is less exact than the Python reader and says less: it never checks column names, and a
-query built by a query builder (Knex, Sequelize, TypeORM) is not read. What it does give is
-which tables a route touches and which names its code mentions, which is what the
+It is less exact than the Python reader and says less: the names in a Prisma call are not compared
+with the schema, and a query built by a query builder (Knex, Sequelize, TypeORM) is not read. What it
+does give is which tables a route touches and which names its code mentions, which is what the
 ownership check needs.
 """
 
@@ -18,15 +18,17 @@ from __future__ import annotations
 
 import functools
 import re
-from typing import Dict, List, Set, Tuple
+from typing import Dict, Iterable, List, Protocol, Set, Tuple
 
 import data_access
+from js_frameworks import expression_from
 from shapes import _balanced, script
 
 MAX_DEPTH = 4
 
-_FUNCTION = re.compile(r"\b(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)\s*(?:<[^>(]*>)?\s*\(")
-_ARROW = re.compile(r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;]{0,200}?)?=\s*(?:async\s*)?(?:<[^>(]*>\s*)?\(")
+_FUNCTION = re.compile(r"\b(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)\s*(?:<[^>(]{0,300}>)?\s*\(")
+_ARROW = re.compile(r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;]{0,200}?)?=\s*(?:async\s*)?(?:<[^>(]{0,300}>\s*)?\(")
+_SHORT = re.compile(r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?[A-Za-z_$][\w$]*\s*=>\s*")      # token => SESSIONS[token]
 _METHOD = re.compile(r"^[ \t]*(?:public\s+|private\s+|protected\s+|static\s+|async\s+)*([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*(?::\s*[^{;]+)?\{",
                      re.MULTILINE)
 _PRISMA = re.compile(
@@ -36,7 +38,8 @@ _PRISMA = re.compile(
 _PRISMA_WRITES = {"create", "createMany", "update", "updateMany", "upsert", "delete", "deleteMany"}
 _IDENT = re.compile(r"[A-Za-z_$][\w$]*")
 _CALL = re.compile(r"(?<![.\w$])([A-Za-z_$][\w$]*)\s*\(|\.([A-Za-z_$][\w$]*)\s*\(")
-_COMPARE = re.compile(r"([\w$.?!\[\]'\"]+)\s*(?:===|!==|==|!=)\s*([\w$.?!\[\]'\"]+)")
+_COMPARE = re.compile(r"(?<![\w$.?!\[\]'\"()])([\w$.?!\[\]'\"()]+)\s*(?:===|!==|==|!=)\s*([\w$.?!\[\]'\"()]+)"
+                      r"|(?<![\w$.?!])([\w$.?!]+)\.equals\(\s*([\w$.?!]+)|\bObject\.is\(\s*([\w$.?!]+)\s*,\s*([\w$.?!]+)")
 # db.query(sql), pool.execute(QUERIES.create), db.query({text: SQL}), db.query(ordersOf(id)): a statement
 # that is run by its name. `get` and `all` mean that only when they are asked of a database.
 _RUN_BY_NAME = re.compile(
@@ -110,23 +113,42 @@ def statements(source: str) -> List[str]:
     return [text for text in texts(source) if data_access.is_sql(text)]
 
 
+_BEHIND_FUNCTION = re.compile(r"\s*(?::\s*[^={;]{0,200}?)?(?=\{)")
+_BEHIND_ARROW = re.compile(r"\s*(?::\s*[^={;]{0,200}?)?=>\s*")
+
+
+MOST_IN_AN_EXPRESSION = 5_000
+
+
 def index_functions(sources: List[Tuple[str, str]]) -> FunctionIndex:
-    """Every named function in the project's JavaScript and TypeScript, with its body."""
+    """Every named function in the project's JavaScript and TypeScript, with its body. The body of (token) => find(token) is
+    written as if it had brackets."""
     index: FunctionIndex = {}
     for file, source in sources:
+        read = 0                                                  # behind the last body that is an expression
+
+        def add(m: "re.Match[str]", at: int) -> None:
+            nonlocal read
+            block = source[at:at + 1] == "{"
+            if not block and read > m.start() and read - m.start() > MOST_IN_AN_EXPRESSION:
+                return                                            # only a program writes functions into each other like this
+            body = _balanced(source, at) if block else expression_from(source, at)
+            if body:
+                index.setdefault(m.group(1), []).append((file, body if block else "{ return " + body + "; }", _line(source, m.start())))
+            if not block:
+                read = at + len(body)
+
         for pattern in (_FUNCTION, _ARROW):
             for m in pattern.finditer(source):
                 args = _balanced(source, m.end() - 1)
                 if not args:
                     continue
-                rest = source[m.end() - 1 + len(args):]
-                opener = re.match(r"\s*(?::\s*[^={;]{0,200}?)?(?:=>\s*)?\{", rest)
-                if not opener or (pattern is _ARROW and "=>" not in opener.group(0)):
-                    continue
-                start = m.end() - 1 + len(args) + opener.end() - 1
-                body = _balanced(source, start)
-                if body:
-                    index.setdefault(m.group(1), []).append((file, body, _line(source, m.start())))
+                behind = m.end() - 1 + len(args)
+                opener = (_BEHIND_ARROW if pattern is _ARROW else _BEHIND_FUNCTION).match(source, behind)
+                if opener:
+                    add(m, opener.end())
+        for m in _SHORT.finditer(source):
+            add(m, m.end())
         for m in _METHOD.finditer(source):          # methods of a class or an object
             if m.group(1) in _KEYWORDS or m.group(1) == "constructor":
                 continue
@@ -137,8 +159,21 @@ def index_functions(sources: List[Tuple[str, str]]) -> FunctionIndex:
     return index
 
 
-def handler_data(body: str, file: str, line: int, index: FunctionIndex) -> data_access.HandlerData:
-    """What one handler's code reads and writes, following the project functions it calls."""
+def compared(code: str) -> Set[str]:
+    """The names that some code compares: existingArticle.author.id !== id, Number(order.userId) !== Number(req.user.id)."""
+    return {name for m in _COMPARE.finditer(code) for part in m.groups() if part for name in _IDENT.findall(part)}
+
+
+class Code(Protocol):
+    """A piece of code and where it stands."""
+    file: str
+    line: int
+    code: str
+
+
+def handler_data(body: str, file: str, line: int, index: FunctionIndex, elsewhere: Iterable[Code] = ()) -> data_access.HandlerData:
+    """What one handler's code reads and writes, following the project functions it calls. `elsewhere` is code that belongs to
+    it and stands in another place: the function that is only named in router.get('/', listOrders)."""
     data = data_access.HandlerData()
     seen: Set[Tuple[str, int]] = set()
 
@@ -172,7 +207,9 @@ def handler_data(body: str, file: str, line: int, index: FunctionIndex) -> data_
                     data_access._IS_SQL_ANY_CASE.match(value)
                     and re.search(r"\b(query|execute|raw|run|all|get|prepare|sql)\w*\s*[(`]\s*$", text[max(0, begin - 80):begin])):
                 continue
-            built = text[begin] == "`" and "${" in value
+            # sql`... ${id}` and prisma.$queryRaw`... ${id}` pass the value on as a parameter.
+            tagged = re.search(r"(?:\$(?:queryRaw|executeRaw)|\bsql|\bSQL)\s*(?:<[^()]{0,200}>\s*)?\Z", text[max(0, begin - 240):begin])
+            built = text[begin] == "`" and "${" in value and not tagged
             found = data_access.parse_sql(_filled(value), where, start_line + text.count("\n", 0, begin), built)
             for access in found:
                 access.statement = data_access.mark(_filled(value))
@@ -186,8 +223,7 @@ def handler_data(body: str, file: str, line: int, index: FunctionIndex) -> data_
             if not followed and not re.search(
                     r"\b(?:const|let|var)\s+" + re.escape(m.group(1)) + r"\s*(?::[^=;]*)?=\s*['\"`]", text):
                 data.unreadable.add((where, start_line + text.count("\n", 0, m.start())))
-        for m in _COMPARE.finditer(text):               # existingArticle.author.id !== id
-            data.checked.update(_IDENT.findall(m.group(1) + " " + m.group(2)))
+        data.checked |= compared(text)
         for m in _CALL.finditer(text):
             name = m.group(1) or m.group(2)
             if data_access.GUARD_CALL.search(name):
@@ -201,4 +237,6 @@ def handler_data(body: str, file: str, line: int, index: FunctionIndex) -> data_
                 data.unreadable.add((where, start_line + text.count("\n", 0, m.start())))
 
     visit(body, file, line, 0)
+    for piece in elsewhere:
+        visit(piece.code, piece.file, piece.line, 0)
     return data

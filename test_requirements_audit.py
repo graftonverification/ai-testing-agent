@@ -112,6 +112,18 @@ def test_requirements_that_are_met_raise_nothing(tmp_path):
         "Linked; nothing in the wording could be checked", "No problem found in what was checked"]
 
 
+def test_a_requirement_about_something_the_source_does_not_show_is_no_fault(tmp_path):
+    requirements = ("# Notes\n\nREQ-1: Only a signed-in user can delete a note (DELETE /notes/{id}).\n\nREQ-2: Anybody can read the list (GET /lists/all).\n\n"
+                    "REQ-3: The members are listed by GET /members.\n")
+    seen = _run(tmp_path, requirements, "@app.delete('/notes/{note_id}')\n@of_our_own\ndef remove(note_id): ...\n"
+                                        "@app.get('/lists/{name}')\ndef lists(name): ...\n@app.get(MEMBERS)\ndef members(): ...\n")
+    assert _titles(seen, "wrong_now") == []
+    assert "REQ-1 requires sign-in, but DELETE /notes/{note_id} shows no access check" in _titles(seen, "likely")
+    assert {"REQ-2 describes GET /lists/all, and the source does not show which route answers it",
+            "REQ-3 describes GET /members, and the source does not show which route answers it"} <= set(_titles(seen, "unclear"))
+    assert "GET /members (not clear)" in app_audit.render_markdown(seen)
+
+
 def test_requirements_with_no_links_are_not_examined_rather_than_many_findings(tmp_path):
     report = _run(tmp_path, "REQ-1 Users are happy.\nREQ-2 Notes are fast.\n",
                   APP.replace("# Requirement: REQ-2, REQ-77\n", "").replace("    Covers: REQ-3\n", ""))

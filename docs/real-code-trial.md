@@ -327,9 +327,113 @@ What it showed about Verdict itself: anyone who can reach that port can start ru
 the owner's model credits. That is fine while it listens only on the local machine, which is
 the default, and worth a line in Verdict's documentation.
 
+## Three more applications: mounted routers, Next.js and Prisma
+
+On 2027-01-01 the audit was run on three more open-source applications, written in ways it had
+not been adjusted for. The first run was recorded before anything was changed. The three are not
+named here, and this section is about the mistakes of the audit, not about theirs.
+
+- **Express:** each router in a file of its own, mounted in another file, and a React frontend.
+- **Next.js:** route files, Prisma, and a helper of its own around `fetch`.
+- **FastAPI:** a Next.js frontend that also has routes of its own.
+
+| First run | Express | Next.js | FastAPI |
+|---|---|---|---|
+| Routes read | 35, all without the address they are mounted at | **0 of 52** | 36 of 40 |
+| Tables read | 0 | 62, where there are 31 | 26, where there are 13 |
+| "Wrong now" | 12, **all false** | 0 | 0 |
+| The report ended with | 12 things broken | **"Nothing is broken"** | "Nothing is broken" |
+
+The Next.js application is the worst result so far, although it shows no false alarm. The audit
+had read no route at all, compared nothing, and still said that nothing was broken. It now says
+that the layers could not be compared and that this is not a pass, and it ends with exit code 3.
+
+| Missed | Why |
+|---|---|
+| Addresses of Express routes | `app.use('/accounts', accountRoutes)` stands in another file than the routes |
+| Checks in front of a router | `app.use(requireUser)`, and a middleware given where the router is mounted |
+| Routes of Next.js | `app/api/**/route.ts` and `pages/api/**` were not read as routes |
+| Checks inside a handler | `const user = await requireUser(request)`, also two functions further in |
+| Requests through a helper | `request('/api/orders', { method: 'POST' })`, where `request` is a function of the project |
+| Tables of Prisma | `schema.prisma` was not read, and each migration counted its tables again |
+| Routes with no access check | A session of the database was taken for the session of a caller, because of its name |
+
+Small examples written on the way showed three more ways to a false "wrong now": a value written
+out in the address (`/orders/1` for `/orders/{id}`), a file in `public/`, and a router whose
+prefix is put together (`prefix=f"{API}/orders"`).
+
+| After the fixes | Express | Next.js | FastAPI |
+|---|---|---|---|
+| Routes read | 35 | 52 | 40 |
+| Tables read | 0 | 31 | 13 |
+| "Wrong now" | 0 | 0 | 0 |
+
+Ten "likely" findings are left, and most of them are open by design, such as a sign-up, a route for
+test data that is mounted only in development, and routes that a guest reaches with a secret link.
+None of these asks who is signed in, and none should. A person who reads the handler can tell in a
+minute, and the audit cannot.
+
+One rule came later, when an AI model read the code with the report of the audit beside it. A route
+may ask a function who is calling, and for a stranger that function may hand back an empty name
+instead of refusing. If the route then never looks at the name, anyone can call it. The audit had
+counted such a function as an access check. A check that turns nobody away, and whose answer nobody
+looks at, no longer counts. On six applications with 190 routes this added no false alarm.
+
+Then fifteen realistic faults were planted, one at a time, in copies of the three. They were
+written down before the audit was run on them. Eleven were found at first, and twelve after one
+more fix (a row found with a query and then deleted). These three are missed:
+
+- **An owner check removed, in an application without tables.** Without a table there is no
+  column that says whose row it is.
+- **The tenant left out of one query.** The handler asks for the caller's membership on the
+  way, and the audit takes any check of permission for the right one.
+- **A member may do what only an administrator may.** This needs a permissions table.
+
+These three applications have now been used to improve the audit, so they are no longer a fair
+test of it. The next ones will be. They are not part of the check in CI.
+
+## Three reviews of that part
+
+Three reviewers who had not written the part about Express, Next.js and Prisma then tried to break it.
+All of them were AI models. The first two wrote 671 small applications for it. Their answer was that it
+was not ready, for three reasons:
+
+- **False "wrong now" on ordinary applications:** a router that a function of the application makes,
+  the settings of Next.js, a request to a page instead of a route, a word of SQL inside a text.
+- **Too little said:** a check that only its name made a check, such as a `requireAuth` whose code lets
+  everybody through.
+- **Small files that took minutes to read.** They had been written to be slow, and nothing said so.
+
+For 350 questions the right answer was known. Most of them were "what happens to somebody who is not
+signed in?". The audit got 177 of them wrong before the repairs and gets 23 wrong now. Most of the 23
+are rows whose owner nobody checks while the audit says nothing. None is a false "wrong now".
+
+The third reviewer came after these repairs, wrote 321 more applications, and also said no. The audit got
+165 of them wrong. It stated 147 things as facts that were not true, and it said nothing about 43 routes
+that were open to everybody. So the first repairs had removed what two reviewers had found, and not the
+reasons behind it. These were the reasons, and what was done:
+
+- **It guessed who checks the caller of a Python route from names and single lines.** It now follows the
+  code of a check, step by step, the way it goes for somebody who sends nothing, and for somebody who
+  sends a token that they made up.
+- **It took a table for complete when a part of it stood somewhere else:** in a mixin, in a later
+  `ALTER TABLE`, in the base class of a library. It now puts the parts together, and where it cannot read
+  one of them it says "unclear".
+- **It said that a request goes nowhere although it had not read every route.** Routes that a call
+  registers are read now. If the address of a route is not written in the source, no request is called wrong.
+
+During these repairs we wrote 215 small applications of our own. The audit, as the third reviewer had seen it,
+got 102 of them wrong, also with mistakes that no reviewer had named, such as the address of a
+router that belongs to a class.
+
+All 321 and all 215 come out right now, and most of our 215 are tests in this repository. But all of them
+have been used for the repairs, as the 350 questions have. So these numbers say what was repaired, and not
+how the audit does on code that it has not seen. Every round has found mistakes that the round before had
+not, and the next one will too. Read a finding as something for a person to check.
+
 ## What these trials do not show
 
-- **Three applications, all small and well kept.** Larger and messier code will expose more.
+- **Six applications, most of them small and well kept.** Larger and messier code will expose more.
 - **The planted faults were chosen by the person who wrote the audit.** They are the kinds
   of fault it was built to find. An outsider's list would score lower.
 - **Four applications have been run, all small and well kept, two of them our own.** One
@@ -348,5 +452,5 @@ would have shown. The same held the first time anything was run: five false alar
 five, from three causes. And the second application run showed a wrong "cleared", which no
 false-alarm count would have revealed.
 
-Next: Django, request shapes through generated clients, query builders in JavaScript
-(Knex, Sequelize, TypeORM), and a real requirements document.
+Next: Django, server actions of Next.js, request shapes through generated clients, query
+builders in JavaScript (Knex, Sequelize, TypeORM, Drizzle), and a real requirements document.

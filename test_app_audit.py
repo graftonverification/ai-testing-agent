@@ -2,6 +2,7 @@
 
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -291,3 +292,100 @@ def test_two_modules_with_one_name_are_two_routers(tmp_path):
 def test_a_migration_is_read_up_to_its_way_back(tmp_path, text, tables):
     (tmp_path / "001.sql").write_text(text)
     assert len(app_audit.build_model(str(tmp_path)).tables) == tables
+
+
+@pytest.mark.parametrize("own, given, path", [
+    ("prefix=f'{API}/orders'", "", "/api/v1/orders/{id}"), ("prefix=API + '/orders'", "", "/api/v1/orders/{id}"),
+    ("prefix=f'{settings.API}/orders'", "", "/api/v1/orders/{id}"), ("", ", prefix=f'{API}/orders'", "/api/v1/orders/{id}"),
+    ("prefix='/orders'", ", prefix=API", "/api/v1/orders/{id}")])
+def test_a_prefix_that_is_put_together_is_read(tmp_path, own, given, path):
+    model = _mounted(tmp_path, own, given)
+    assert [r.path for r in model.routes] == [path] and not model.routes[0].front_unknown
+
+
+@pytest.mark.parametrize("own, given", [
+    ("prefix=make_prefix('orders')", ""), ("prefix=f'{os.environ[NAME]}/orders'", ""), ("prefix='/orders'", ", prefix=mount(1)")])
+def test_a_prefix_that_cannot_be_read_makes_no_request_wrong(tmp_path, own, given):
+    """It used to be left out without a word, and every request to these routes was "wrong now"."""
+    model = _mounted(tmp_path, own, given)
+    report = app_audit.audit(model)
+    assert model.routes[0].front_unknown and not report.of("wrong_now")
+    assert any("where their router is mounted" in line for line in report.not_examined)
+
+
+def _mounted(tmp_path, own, given):
+    (tmp_path / "app.py").write_text(
+        "from fastapi import APIRouter, FastAPI\n\nAPI = '/api/v1'\n" f"router = APIRouter({own})\n\n\n"
+        "@router.get('/{id}')\ndef one(id): ...\n\n\napp = FastAPI()\n" f"app.include_router(router{given})\n")
+    (tmp_path / "web").mkdir()
+    (tmp_path / "web" / "a.ts").write_text("fetch(`/api/v1/orders/${id}`);\n")
+    return app_audit.build_model(str(tmp_path))
+
+
+@pytest.mark.parametrize("app, forgotten", [
+    ("from orders import router as orders\nfrom bills import router as bills\napp.include_router(bills)\n", True),
+    ("from orders import router as orders\nfrom bills import router as bills\napp.include_router(bills)\napp.include_router(orders)\n", False),
+    ("import orders, bills\nfor module in (orders, bills):\n    app.include_router(module.router)\n", False),
+    ("import orders, bills\napp.include_router(bills.router)\nfor router in more:\n    app.include_router(router)\n", False),
+    ("", False)])
+def test_a_router_that_was_never_included_is_reported(tmp_path, app, forgotten):
+    """It used to count as if it stood at the front of the application, so nothing was said."""
+    router = "from fastapi import APIRouter\n\nrouter = APIRouter(prefix='/{0}')\n\n\n@router.get('/')\ndef every_one(): ...\n"
+    (tmp_path / "orders.py").write_text(router.format("orders"))
+    (tmp_path / "bills.py").write_text(router.format("bills"))
+    (tmp_path / "app.py").write_text("from fastapi import FastAPI\n\napp = FastAPI()\n" + app)
+    (tmp_path / "web.ts").write_text("fetch('/orders/');\nfetch('/bills/');\n")
+    report = app_audit.audit(app_audit.build_model(str(tmp_path)))
+    assert [f.title for f in report.of("likely")] == (
+        ["The frontend calls GET /orders/, and the router that would answer it is mounted nowhere"] if forgotten else [])
+    assert not report.of("wrong_now")
+
+
+ASKS_ONLY = ("def current_user(request: Request):\n    token = request.cookies.get('token')\n    try:\n        return jwt.decode(token, KEY)\n"
+             "    except InvalidToken:\n        return None\n")
+TAKES_ANY = "@app.post('/orders')\ndef create(order: dict, user=Depends(current_user)):\n    db.add(Order(**order))\n"
+
+
+@pytest.mark.parametrize("source, open_to_all", [
+    (ASKS_ONLY + TAKES_ANY, True),
+    (ASKS_ONLY + TAKES_ANY.replace("**order", "**order, made_by=user"), True),
+    (ASKS_ONLY.replace("return None", "return ''") + TAKES_ANY, True),
+    (ASKS_ONLY + TAKES_ANY.replace("order: dict, user=Depends(current_user)", "order: dict").replace("'/orders'", "'/orders', dependencies=[Depends(current_user)]"), True),
+    (ASKS_ONLY + "User = Annotated[Optional[dict], Depends(current_user)]\n" + TAKES_ANY.replace("user=Depends(current_user)", "user: User"), True),
+    # A wrong token fails, and somebody who sends none at all gets through.
+    (ASKS_ONLY.replace("    try:\n        return", "    if token is None:\n        return None\n    return").replace("    except InvalidToken:\n        return None\n", "") + TAKES_ANY, True),
+    # The handler stops a stranger itself.
+    (ASKS_ONLY + TAKES_ANY.replace("    db.add", "    if not user:\n        raise HTTPException(401)\n    db.add"), False),
+    (ASKS_ONLY + TAKES_ANY.replace("**order", "**order, made_by=user.id"), False),
+    # The check refuses, or something that it asks does.
+    (ASKS_ONLY.replace("return None", "raise HTTPException(401)") + TAKES_ANY, False),
+    (ASKS_ONLY.replace("    try:\n        return", "    return").replace("    except InvalidToken:\n        return None\n", "") + TAKES_ANY, False),
+    (ASKS_ONLY.replace("request: Request", "request: Request, scheme=Depends(oauth2_scheme)") + TAKES_ANY, False),
+    (ASKS_ONLY.replace("request: Request", "request: Request, signed=Depends(signed_in)") + "def signed_in():\n    raise HTTPException(401)\n" + TAKES_ANY, False),
+    # Nobody can tell which of the two is meant, or what it does.
+    (ASKS_ONLY + ASKS_ONLY + TAKES_ANY, False), (TAKES_ANY, False)])
+def test_a_check_that_hands_back_nothing_for_a_stranger_is_no_access_check(tmp_path, source, open_to_all):
+    """Found in an open-source application: its other routes test the empty name, and one forgot to."""
+    (tmp_path / "app.py").write_text("from fastapi import Depends, FastAPI\n\napp = FastAPI()\n" + source)
+    found = [f for f in app_audit.audit(app_audit.build_model(str(tmp_path))).of("likely")
+             if f.title == "POST /orders changes data and shows no access check"]
+    assert bool(found) == open_to_all
+    assert not found or "`current_user` stands in front of it, but it lets callers through who are not signed in" in found[0].detail
+
+
+def test_a_handler_that_hands_the_empty_name_on_to_code_that_nobody_can_see(tmp_path):
+    """save(order, user) may refuse it, or not. So a person has to look, and the finding says where."""
+    (tmp_path / "app.py").write_text("from fastapi import Depends, FastAPI\nfrom shop_library import save\n\napp = FastAPI()\n" + ASKS_ONLY
+                                     + TAKES_ANY.replace("db.add(Order(**order))", "save(order, user)"))
+    (found,) = [f for f in app_audit.audit(app_audit.build_model(str(tmp_path))).findings if f.title == "POST /orders changes data and shows no access check"]
+    assert found.group == "likely" and "Whether the code of `create` turns them away, this audit cannot tell" in found.detail
+
+
+def test_an_application_with_thousands_of_routes_is_read_in_seconds(tmp_path):
+    many = range(1500)
+    (tmp_path / "app.py").write_text("".join(f"@app.get('/shop/{i}/orders/{{id}}')\ndef get_{i}(id): ...\n@app.post('/shop/{i}/orders')\ndef add_{i}(): ...\n" for i in many))
+    (tmp_path / "web.js").write_text("".join(f"fetch(`/shop/{i}/orders/${{id}}`);\n" for i in many) + "fetch('/shop/none');\n")
+    began = time.time()
+    report = app_audit.audit(app_audit.build_model(str(tmp_path)))
+    assert time.time() - began < 15
+    assert [f.title for f in report.of("wrong_now")] == ["The frontend calls GET /shop/none, which no backend route defines"]

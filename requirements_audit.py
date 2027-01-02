@@ -143,17 +143,23 @@ def check(model: app_audit.AppModel, requirements: list, links: Optional[dict] =
         row = Row(req.id)
         routes: List[app_audit.Route] = []
         missing: List[str] = []
+        not_shown: List[str] = []
         for method, path in _ROUTE_IN_TEXT.findall(req.text):
             path = path.rstrip(".:")
             key = (method, app_audit.normalize_path(path))
-            found = [(i, r) for i, r in enumerate(model.routes) if app_audit._match(key, {r.key})]
+            found = [(i, r) for i, r in enumerate(model.routes) if app_audit._match(key, {r.key})] or [
+                (i, r) for i, r in enumerate(model.routes) if app_audit.answers_one(key, r)]
             if found:
                 for i, r in found:
                     traced_routes.add(i)
                     if r not in routes:
                         routes.append(r)
             elif model.routes:
-                missing.append(f"{method} {path}")
+                other = app_audit.who_may_answer(model, key)
+                (not_shown if other else missing).append(f"{method} {path}")
+                if other:
+                    add("unclear", f"{req.id} describes {method} {path}, and the source does not show which route answers it",
+                        f"\u201c{req.text[:140]}\u201d {other}", f"requirements line {req.line}", requirement=req.id)
         for index, ids in by_handler.items():
             if req.id in ids:
                 traced_routes.add(index)
@@ -189,10 +195,10 @@ def check(model: app_audit.AppModel, requirements: list, links: Optional[dict] =
             for route in routes:
                 question = ask(req, "sign-in", f"{route.method} {route.path}")
                 if not route.auth_evidence:
-                    problems.append("no access check")
-                    add("wrong_now", f"{req.id} requires sign-in, but {route.method} {route.path} shows no access check",
-                        f"\u201c{text[:140]}\u201d No dependency, decorator or middleware on this route looks like "
-                        "an access check.", app_audit._where(route), check="refuses_anonymous",
+                    group, why = app_audit.how_sure(model, route)
+                    problems.append("no access check" if group == "wrong_now" else "no access check seen")
+                    add(group, f"{req.id} requires sign-in, but {route.method} {route.path} shows no access check",
+                        f"\u201c{text[:140]}\u201d {why}", app_audit._where(route), check="refuses_anonymous",
                         method=route.method, path=route.path, requirement=req.id, asked_by=question,
                         relies_on=app_audit.rests_on(route))
                     result.supersedes.add(f"{route.method} {route.path} changes data and shows no access check")
@@ -241,13 +247,15 @@ def check(model: app_audit.AppModel, requirements: list, links: Optional[dict] =
                                 f"\u201c{text[:140]}\u201d The column has no UNIQUE constraint, so duplicates will be "
                                 "accepted.", app_audit._where(table), asked_by=question)
 
-        linked = [f"{r.method} {r.path}" for r in routes] + [f"{m} (missing)" for m in missing] + columns
+        linked = [f"{r.method} {r.path}" for r in routes] + [f"{m} (missing)" for m in missing] + [f"{m} (not clear)" for m in not_shown] + columns
         row.linked_to = ", ".join(linked)
         row.checked = ", ".join(dict.fromkeys(checked))
         if linked:
             result.linked += 1
         if problems or missing:
             row.result = "Problem: " + ", ".join(sorted(set(problems + (["route missing"] if missing else []))))
+        elif not_shown:
+            row.result = "Not clear which route answers it"
         elif checked:
             row.result = "No problem found in what was checked"
         elif linked:

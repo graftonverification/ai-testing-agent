@@ -34,8 +34,12 @@ from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import app_audit
 import data_access
+from app_audit import safe
 
-FORMAT = 2       # 1 did not say what the audit could not read
+FORMAT = 3
+# An audit by this version sees other things than one by an earlier version did. Compared with that one, a repair of the
+# audit would look like a change of the application.
+EARLIER = {1: "did not write down what it could not read", 2: "did not read everything that this one reads"}
 _GROUP_NAMES = {"wrong_now": "Wrong now", "likely": "Likely to go wrong", "unclear": "Unclear"}
 _ORDER = {"wrong_now": 0, "likely": 1, "unclear": 2}
 _FIELDS = ("group", "title", "detail", "where", "check", "method", "path", "asked_by", "relies_on")
@@ -403,11 +407,11 @@ class Baseline:
 def load(text: str) -> Baseline:
     try:
         data = json.loads(text)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise BaselineError("the baseline is not valid JSON") from exc
-    if isinstance(data, dict) and data.get("format") == 1:
-        raise BaselineError("the baseline is from an earlier version, which did not write down what it could not "
-                            "read. Save it again with `audit --save`")
+    made_by = data.get("format") if isinstance(data, dict) else None
+    if isinstance(made_by, int) and made_by in EARLIER:
+        raise BaselineError(f"the baseline is from an earlier version, which {EARLIER[made_by]}. Save it again with `audit --save`")
     if not isinstance(data, dict) or data.get("format") != FORMAT or not isinstance(data.get("findings"), list):
         raise BaselineError("the baseline was not written by `audit --save`, or by a different version")
     findings = []
@@ -520,6 +524,7 @@ def compare(report, baseline: Baseline) -> Change:
     unread = newly_unread(model, before)
     everywhere = [f"`{file}`: {why}." for file, why in unread.items()] + lost_layers(model, before.layers)
     everywhere += [] if model.names_read else [f"{line}." for line in model.unread()]
+    everywhere += model.not_compared() if before.layers.get("backend routes") else []
     everywhere += [_INPUTS[name] for name in before.inputs if name not in report.inputs and name in _INPUTS]
     # When a whole file of questions is missing, one line says so. Otherwise each question is named.
     dropped = no_longer_asked(report, [q for q in before.asked if (
@@ -541,6 +546,7 @@ def compare(report, baseline: Baseline) -> Change:
         change.not_examined.append(f"{len(dropped) - 10} more question(s) that were asked before, and not this time.")
     change.not_examined += list(dict.fromkeys(hidden))
     change.never_examined = [f"`{path}` ({why})" for path, why in model.files_skipped.items() if path not in unread]
+    change.never_examined += ["how the layers fit together (no backend route was found)"] if model.not_compared() and not everywhere else []
     found = model.layers()
     change.fewer = [f"{layer}: {count} before, {found[layer]} now" for layer, count in before.layers.items()
                     if 0 < found.get(layer, 0) < count]
@@ -573,22 +579,23 @@ def render_markdown(change: Change) -> str:
     lines = ["# Application audit: what this change does", "", verdict, ""]
     if change.not_examined:
         lines += [f"## Not examined this time ({len(change.not_examined)})", ""]
-        lines += [f"- {item}" for item in change.not_examined] + [""]
+        lines += [f"- {safe(item)}" for item in change.not_examined] + [""]
     for title, findings in ((f"New ({len(change.new)})", change.new),
                             (f"Could not be examined before ({len(change.unknown_before)})", change.unknown_before)):
         if findings:
             lines += [f"## {title}", ""]
         for f in findings:
-            lines += [f"- **{f['title']}**", f"  {_GROUP_NAMES.get(f['group'], f['group'])}. {f['detail']} `{f['where']}`"]
+            where = f"`{f['where']}`"
+            lines += [f"- **{safe(f['title'])}**", f"  {_GROUP_NAMES.get(f['group'], f['group'])}. {safe(f['detail'])} {safe(where)}"]
         lines += [""] if findings else []
     if change.fixed:
         lines += [f"## Fixed ({len(change.fixed)})", ""]
-        lines += [f"- {f['title']}" for f in change.fixed]
+        lines += [f"- {safe(f['title'])}" for f in change.fixed]
         lines.append("")
     if change.gone:
         lines += [f"## Not found this time, and perhaps not fixed ({len(change.gone)})", "",
                   "The earlier audit had these. They may be gone only because of what could not be examined.", ""]
-        lines += [f"- {f['title']}" for f in change.gone]
+        lines += [f"- {safe(f['title'])}" for f in change.gone]
         lines.append("")
     total = sum(change.unchanged.values())
     if total:
@@ -598,6 +605,6 @@ def render_markdown(change: Change) -> str:
         lines += [f"Less was found than before ({'; '.join(change.fewer)}). If this change did not remove them, the "
                   "audit no longer sees them, and what looks fixed may not be.", ""]
     if change.never_examined:
-        lines += [f"Not examined before this change either: {', '.join(change.never_examined)}.", ""]
+        lines += [safe(f"Not examined before this change either: {', '.join(change.never_examined)}."), ""]
     lines += ["The audit reads source and compares its layers. It does not run the application.", ""]
     return "\n".join(lines).rstrip() + "\n"

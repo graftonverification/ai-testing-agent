@@ -19,9 +19,9 @@ from __future__ import annotations
 import ast
 import functools
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Callable, Dict, FrozenSet, Iterable, List, Optional, Set, Tuple
 from urllib.parse import unquote
 
 _SIMPLE_TYPES = {"int", "str", "float", "bool", "bytes", "date", "datetime", "time", "timedelta", "UUID", "UUID4", "Decimal",
@@ -41,12 +41,17 @@ class Shape:
     source: str = ""                 # what the shape was read from, for the report
     body_type: str = ""              # frontend: the TypeScript type of the body, until resolved
     hidden: Set[str] = field(default_factory=set)    # which of body, query and response are there and not all read
+    takes_more: bool = False         # the body may carry any other field: extra = "allow"
+    query_open: bool = False         # something that the handler depends on may read other query parameters
+    may_read: FrozenSet[str] = frozenset()      # query parameters that a check of a library may read: token
 
 
 # ── Backend: FastAPI and Pydantic ─────────────────────────────────────────────
 
 
 def _last(node: Optional[ast.AST]) -> str:
+    if isinstance(node, ast.Subscript):              # Page of Page[Order]
+        node = node.value
     if isinstance(node, ast.Name):
         return node.id
     if isinstance(node, ast.Attribute):
@@ -61,6 +66,12 @@ def _inner_names(annotation: Optional[ast.AST]) -> List[str]:
     if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
         return re.findall(r"[A-Za-z_]\w*", annotation.value)
     return [_last(n) for n in ast.walk(annotation) if isinstance(n, (ast.Name, ast.Attribute)) and _last(n)]
+
+
+def _may_be_none(annotation: Optional[ast.AST]) -> bool:
+    """Optional[str], str | None, Any."""
+    return bool({"Optional", "None", "Any"} & set(_inner_names(annotation))) or annotation is not None and any(
+        isinstance(n, ast.Constant) and n.value is None for n in ast.walk(annotation))
 
 
 def type_aliases(trees: Iterable[Tuple[str, ast.AST]]) -> Dict[str, ast.AST]:
@@ -91,11 +102,11 @@ def simple_types(trees: Iterable[Tuple[str, ast.AST]]) -> Set[str]:
 
 
 def _parameter(annotation: Optional[ast.AST], default: Optional[ast.AST],
-               aliases: Dict[str, ast.AST]) -> Tuple[str, Optional[ast.Call], List[str]]:
+               aliases: Dict[str, ast.AST]) -> Tuple[str, Optional[ast.Call], Optional[ast.AST]]:
     """Where a parameter's value comes from (one of _ARRIVES, or "" when nothing says so), the call that says it,
-    and the names in its type."""
+    and its type."""
     for _ in range(5):
-        annotation = aliases.get(_last(annotation), annotation)
+        annotation = annotation if isinstance(annotation, ast.Subscript) else aliases.get(_last(annotation), annotation)
     says = [default]
     if isinstance(annotation, ast.Subscript) and _last(annotation.value) == "Annotated" and isinstance(annotation.slice, ast.Tuple):
         says += annotation.slice.elts[1:]
@@ -103,11 +114,11 @@ def _parameter(annotation: Optional[ast.AST], default: Optional[ast.AST],
     for part in says:
         name = _last(part.func if isinstance(part, ast.Call) else part)
         if name in _ARRIVES:
-            return name, part if isinstance(part, ast.Call) else None, _inner_names(annotation)
-    return "", None, _inner_names(annotation)
+            return name, part if isinstance(part, ast.Call) else None, annotation
+    return "", None, annotation
 
 
-def _response_model(annotation: Optional[ast.AST], models: Dict[str, Dict[str, bool]]) -> str:
+def _response_model(annotation: Optional[ast.AST], models: Dict[str, Fields]) -> str:
     """The model a handler answers with, or "" when that is not one model of this project."""
     names = [name for name in _inner_names(annotation) if name not in _WRAPPERS and name != "None"]
     if not names or not all(name in models for name in names):
@@ -116,64 +127,255 @@ def _response_model(annotation: Optional[ast.AST], models: Dict[str, Dict[str, b
     return names[0] if len(set(names)) == 1 or whole else ""
 
 
-def _field_required(value: Optional[ast.AST]) -> bool:
-    if value is None:
-        return True
-    if isinstance(value, ast.Call) and _last(value.func) == "Field":
-        if any(k.arg in ("default", "default_factory") for k in value.keywords):
+# What only Pydantic 2 has. Pydantic 1 does not ask for a value of `note: Optional[str]`.
+_PYDANTIC_2 = {"ConfigDict", "model_config", "field_validator", "model_validator", "computed_field", "model_serializer", "field_serializer", "RootModel", "TypeAdapter",
+               "model_dump", "model_dump_json", "model_validate", "model_validate_json", "model_copy", "BeforeValidator", "AfterValidator", "StringConstraints", "pydantic_settings"}
+
+
+def _field_required(item: ast.AnnAssign, second: bool) -> bool:
+    """Whether a request must give a field. `second` says that the source shows Pydantic 2."""
+    told = [call for part in (item.value, item.annotation) if part is not None for call in ast.walk(part) if isinstance(call, ast.Call) and _last(call.func) == "Field"]
+    if item.value is not None and item.value not in told:
+        return False
+    for call in told:
+        if any(k.arg in ("default", "default_factory") for k in call.keywords):
             return False
-        return not value.args or (isinstance(value.args[0], ast.Constant) and value.args[0].value is Ellipsis)
-    return False
+        if call.args:
+            return isinstance(call.args[0], ast.Constant) and call.args[0].value is Ellipsis
+    return second or not _may_be_none(item.annotation)
 
 
-def pydantic_models(trees: Iterable[Tuple[str, ast.AST]]) -> Dict[str, Dict[str, bool]]:
+class Fields(Dict[str, bool]):
+    """The fields of a Pydantic model by the names that a request gives them, and whether it must give them."""
+
+    def __init__(self, *args: object):
+        super().__init__(*args)
+        self.answered: List[str] = list(self)      # the names in a response
+        self.unknown = False                       # the source does not show by what names a request gives them
+        self.takes_more = False                    # a request may give it other fields: extra = "allow"
+        self.answers_more = False                  # a response may have other fields, or not all of these
+
+
+_BY_NAME = ("populate_by_name", "validate_by_name", "allow_population_by_field_name")
+_IN_CAMEL = {"to_camel": lambda name: re.sub(r"_+([a-z\d])", lambda m: m.group(1).upper(), name),
+             "to_pascal": lambda name: "".join(part[:1].upper() + part[1:] for part in name.split("_"))}
+
+
+def _told_about_names(node: ast.ClassDef) -> Dict[str, ast.AST]:
+    """What a model is told for all of its fields: model_config = ConfigDict(alias_generator=to_camel), and class Config of Pydantic 1."""
+    found: Dict[str, ast.AST] = {}
+    for item in node.body:
+        targets = item.targets if isinstance(item, ast.Assign) else [item.target] if isinstance(item, ast.AnnAssign) else []
+        if any(_last(target) == "model_config" for target in targets) and item.value is not None:
+            if isinstance(item.value, ast.Call):
+                found.update({kw.arg or "alias_generator": kw.value for kw in item.value.keywords})
+            elif isinstance(item.value, ast.Dict):
+                found.update({key.value if isinstance(key, ast.Constant) else "alias_generator": value for key, value in zip(item.value.keys, item.value.values)})
+            else:
+                found["alias_generator"] = item.value      # a name that may stand for anything
+        if isinstance(item, ast.ClassDef) and item.name == "Config":
+            found.update({_last(target): part.value for part in item.body if isinstance(part, ast.Assign) for target in part.targets})
+    return found
+
+
+def _alias(item: ast.AnnAssign, kinds: Tuple[str, ...]) -> Tuple[Optional[str], bool]:
+    """(the other name of a field, whether the source shows it): kind: str = Field(alias="type")."""
+    told = {kw.arg: kw.value for part in (item.value, item.annotation) if part is not None for call in ast.walk(part)
+            if isinstance(call, ast.Call) and _last(call.func) == "Field" for kw in call.keywords}
+    given = next((told[kind] for kind in kinds if kind in told), None)
+    if given is None or isinstance(given, ast.Constant) and given.value is None:
+        return None, True
+    return (given.value, True) if isinstance(given, ast.Constant) and isinstance(given.value, str) else (None, False)
+
+
+class _Model:
+    """A Pydantic model with what it has from the classes that it is made from."""
+
+    def __init__(self) -> None:
+        self.fields: Dict[str, ast.AnnAssign] = {}
+        self.computed: Dict[str, str] = {}                   # @computed_field def total(self): only a response has it
+        self.told: Dict[str, ast.AST] = {}                   # what it is told for all of its fields
+        self.unknown = self.fills_in = self.writes_itself = False
+
+
+# Bases that bring no field of their own.
+_NO_FIELDS = {"BaseModel", "SQLModel", "Generic", "ABC", "object", "Protocol", "BaseSettings"}
+
+
+def _in_class(node: ast.ClassDef, model: _Model) -> None:
+    """What the functions of a model do with its fields."""
+    for item in node.body:
+        for decorator in item.decorator_list if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) else ():
+            name = _last(decorator.func if isinstance(decorator, ast.Call) else decorator)
+            said = {k.arg: k.value.value for k in decorator.keywords if isinstance(k.value, ast.Constant)} if isinstance(decorator, ast.Call) else {}
+            if name == "computed_field":
+                model.computed[item.name] = str(said.get("alias") or "")                                    # type: ignore[attr-defined]
+            model.writes_itself |= name == "model_serializer"
+            model.fills_in |= name == "model_validator" and said.get("mode") in ("before", "wrap") or name == "root_validator" and said.get("pre") is True
+
+
+def pydantic_models(trees: Iterable[Tuple[str, ast.AST]]) -> Dict[str, Fields]:
     """Every Pydantic model in the project: class name → {field: required}."""
     classes: Dict[str, ast.ClassDef] = {}
+    functions: Set[str] = set()
+    second = False
     for _, tree in trees:
         for node in ast.walk(tree):
             if isinstance(node, ast.ClassDef):
                 classes.setdefault(node.name, node)
-    models: Dict[str, Dict[str, bool]] = {}
+            elif isinstance(node, ast.FunctionDef):
+                functions.add(node.name)
+            second = second or (getattr(node, "id", None) or getattr(node, "attr", None) or isinstance(node, ast.alias) and node.name) in _PYDANTIC_2
+    own: Dict[str, _Model] = {}
 
-    def resolve(name: str, depth: int = 0) -> Optional[Dict[str, bool]]:
-        if name in models:
-            return models[name]
+    def resolve(name: str, depth: int = 0) -> Optional[_Model]:
+        if name in own:
+            return own[name]
         node = classes.get(name)
         if node is None or depth > 8:
             return None
-        fields: Dict[str, bool] = {}
-        is_model = False
+        model, is_model = _Model(), False
         for base in node.bases:
             base_name = _last(base)
-            if base_name in ("BaseModel", "SQLModel"):
-                is_model = True
-            else:
-                inherited = resolve(base_name, depth + 1)
-                if inherited is not None:
-                    is_model = True
-                    fields.update(inherited)
+            inherited = None if base_name in ("BaseModel", "SQLModel") else resolve(base_name, depth + 1)
+            is_model = is_model or inherited is not None or base_name in ("BaseModel", "SQLModel")
+            if inherited is None:
+                model.unknown |= base_name not in _NO_FIELDS and not isinstance(classes.get(base_name), ast.ClassDef)
+                continue
+            model.fields.update(inherited.fields)
+            model.computed.update(inherited.computed)
+            model.told.update(inherited.told)
+            for flag in ("unknown", "fills_in", "writes_itself"):
+                setattr(model, flag, getattr(model, flag) or getattr(inherited, flag))
         if not is_model:
             return None
+        model.told.update(_told_about_names(node))
+        _in_class(node, model)
         for item in node.body:
             if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
                 if item.target.id.startswith("_") or item.target.id == "model_config":
                     continue
                 if "ClassVar" in _inner_names(item.annotation):
                     continue
-                fields[item.target.id] = _field_required(item.value)
-        models[name] = fields
-        return fields
+                model.fields[item.target.id] = item
+        own[name] = model
+        return model
 
-    for name in list(classes):
-        resolve(name)
-    return models
+    def named(name: str) -> Fields:
+        model = own[name]
+        told, generator = model.told, model.told.get("alias_generator")
+        made = None if generator is None or _last(generator) in functions else _IN_CAMEL.get(_last(generator))
+        either = any(isinstance(told.get(key), ast.Constant) and told[key].value for key in _BY_NAME)
+        found, answered, unknown = Fields(), [], model.unknown or generator is not None and made is None
+        for field_name, item in model.fields.items():
+            sent, shown = _alias(item, ("validation_alias", "alias"))
+            answers, shown_too = _alias(item, ("serialization_alias", "alias"))
+            unknown = unknown or not shown or not shown_too
+            by_rule = made(field_name) if made else field_name
+            sent = sent or by_rule
+            if not _left_out(item):
+                answered.append(answers or by_rule)
+            if sent != field_name and either:
+                found.update({sent: False, field_name: False})            # a request may use this name or that one
+            else:
+                found[sent] = _field_required(item, second) and not model.fills_in
+        found.answered = answered + [alias or (made(field_name) if made else field_name) for field_name, alias in model.computed.items()]
+        extra = told.get("extra")
+        more = extra is not None and "allow" in (_last(extra), getattr(extra, "value", None))
+        found.unknown, found.takes_more, found.answers_more = unknown, more or model.fills_in, more or model.writes_itself
+        return found
+
+    return {name: named(name) for name in classes if resolve(name) is not None}
 
 
-def handler_shape(func: ast.AST, path: str, models: Dict[str, Dict[str, bool]],
-                  aliases: Optional[Dict[str, ast.AST]] = None, simple: Iterable[str] = ()) -> Optional[Shape]:
+def _left_out(item: ast.AnnAssign) -> bool:
+    """Whether a field is never in a response: password_hash: str = Field(exclude=True)."""
+    return any(k.arg == "exclude" and isinstance(k.value, ast.Constant) and k.value.value is True for part in (item.value, item.annotation) if part is not None
+               for call in ast.walk(part) if isinstance(call, ast.Call) and _last(call.func) == "Field" for k in call.keywords)
+
+
+# ── What a handler depends on ─────────────────────────────────────────────────
+
+Callables = Dict[str, List[ast.AST]]
+_READS_NO_QUERY = re.compile(r"(?:OAuth2\w*|OpenIdConnect|HTTP(?:Bearer|Basic|Digest)|APIKey(?:Header|Cookie)|RateLimiter|(?:get_)?(?:async_)?(?:db|session))\Z")
+# What is not in this source and has the name of a check reads no more than a token there: current_user, require_admin.
+_READS_A_TOKEN = re.compile(r"(?:get_)?(?:optional_)?(?:current|active)_\w+\Z|(?:require|verify|check|ensure)_\w*(?:user|admin|staff|auth|login|role|token|key|permission)\w*\Z")
+_A_TOKEN = frozenset(("token", "access_token", "api_key", "key"))
+
+
+def callables(trees: Iterable[Tuple[str, ast.AST]]) -> Callables:
+    """Everything that Depends() can be given: the functions, the classes, and names like oauth2 = OAuth2PasswordBearer("token")."""
+    found: Callables = {}
+    for _, tree in trees:
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                found.setdefault(node.name, []).append(node)
+            elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        found.setdefault(target.id, []).append(node.value)
+    return found
+
+
+def _parameters(func: ast.AST) -> List[Tuple[ast.arg, Optional[ast.AST]]]:
+    """Each parameter of a function with its default."""
+    args = func.args                                                                                          # type: ignore[attr-defined]
+    positional = args.posonlyargs + args.args
+    defaults: List[Optional[ast.AST]] = [None] * (len(positional) - len(args.defaults)) + list(args.defaults)
+    return [pair for pair in list(zip(positional, defaults)) + list(zip(args.kwonlyargs, args.kw_defaults)) if pair[0].arg not in ("self", "cls")]
+
+
+def _query_name(arg: ast.arg, call: Optional[ast.Call]) -> Optional[str]:
+    """The name of a query parameter in the address, None when nobody can tell: from_date: str = Query(..., alias="from")."""
+    told = {k.arg: k.value for k in call.keywords} if call is not None else {}
+    given = told.get("validation_alias", told.get("alias"))
+    return arg.arg if given is None else given.value if isinstance(given, ast.Constant) and isinstance(given.value, str) else None
+
+
+def _asked_by(name: str, known: Callables, models: Dict[str, Fields], aliases: Dict[str, ast.AST], depth: int = 0) -> Optional[Set[str]]:
+    """The query parameters that a dependency reads, None when nobody can tell: def paging(page: int = 1, size: int = 20)."""
+    there = known.get(name, [])
+    if len(there) != 1 or depth > 5:
+        return set() if not there and (_READS_NO_QUERY.match(name) or _READS_A_TOKEN.match(name)) else None
+    node = there[0]
+    if isinstance(node, ast.Call):                                # an object that is called: admin = RoleChecker("admin")
+        return _asked_by(_last(node.func), known, models, aliases, depth + 1)
+    found: Set[str] = set(models.get(name, ()))
+    functions = [part for part in ast.walk(node) if isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef))] if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) \
+        else [part for part in getattr(node, "body", []) if getattr(part, "name", "") in ("__init__", "__call__")]
+    found |= {part.target.id for part in getattr(node, "body", []) if isinstance(node, ast.ClassDef) and isinstance(part, ast.AnnAssign) and isinstance(part.target, ast.Name)}
+    if isinstance(node, ast.ClassDef) and any(_last(base) not in _NO_FIELDS for base in node.bases) and name not in models:
+        return None
+    for function in functions:                                    # also those inside: def needs(role): def check(...): ...; return check
+        for arg, default in _parameters(function):
+            comes_from, call, kind = _parameter(arg.annotation, default, aliases)
+            if comes_from in ("Depends", "Security"):
+                more = _asked_by(_given_to(call, kind), known, models, aliases, depth + 1)
+                if more is None:
+                    return None
+                found |= more
+            elif "Request" in _inner_names(kind) and "query_params" in {getattr(part, "attr", "") for part in ast.walk(function)}:
+                return None
+            elif comes_from in ("", "Query"):
+                named = _query_name(arg, call)
+                if named is None:
+                    return None
+                found.add(named)
+    return found
+
+
+def _given_to(call: Optional[ast.Call], kind: Optional[ast.AST]) -> str:
+    """paging of Depends(paging) and of Depends(paging(50)), and Paging of `paging: Paging = Depends()`."""
+    given = (call.args[0] if call.args else next((k.value for k in call.keywords if k.arg in ("dependency", "use_cache") and k.arg == "dependency"), None)) if call is not None else None
+    return _last(given.func if isinstance(given, ast.Call) else given if given is not None else kind)
+
+
+def handler_shape(func: ast.AST, path: str, models: Dict[str, Fields],
+                  aliases: Optional[Dict[str, ast.AST]] = None, simple: Iterable[str] = (), known: Optional[Callables] = None, depends: Iterable[str] = ()) -> Optional[Shape]:
     """The shape a FastAPI handler declares, or None when it is not a FastAPI handler.
 
-    `aliases` and `simple` are what type_aliases and simple_types found in the project."""
+    `aliases`, `simple` and `known` are what type_aliases, simple_types and callables found in the project, and `depends` what
+    its decorator and its router depend on."""
     decorator = None
     for d in getattr(func, "decorator_list", []):
         if isinstance(d, ast.Call) and isinstance(d.func, ast.Attribute) and d.func.attr in (
@@ -182,30 +384,42 @@ def handler_shape(func: ast.AST, path: str, models: Dict[str, Dict[str, bool]],
     if decorator is None:
         return None
     shape = Shape(source=getattr(func, "name", ""))
-    path_params = set(re.findall(r"\{(\w+)[^}]*\}", path))
-    args = func.args
-    positional = args.posonlyargs + args.args
-    defaults: List[Optional[ast.AST]] = [None] * (len(positional) - len(args.defaults)) + list(args.defaults)
-    params = list(zip(positional, defaults)) + list(zip(args.kwonlyargs, args.kw_defaults))
+    path_params = {a or b for a, b in re.findall(r"\{(\w+)[^}]*\}|<(?:[^<>:]+:)?(\w+)>", path)}      # /orders/<int:id> of Flask too
+    params = _parameters(func)
+    if "request" not in {arg.arg for arg, _ in params} and any(isinstance(node, ast.Name) and node.id == "request" for node in ast.walk(func)):
+        return None                                               # request of Flask, which every handler can read
     query: Dict[str, bool] = {}
     takes_raw_request = False
+    asked = list(depends)
     for arg, default in params:
-        if arg.arg in ("self", "cls") or arg.arg in path_params:
+        if arg.arg in path_params:
             continue
-        comes_from, call, names = _parameter(arg.annotation, default, aliases or {})
+        comes_from, call, kind = _parameter(arg.annotation, default, aliases or {})
+        if comes_from in ("Depends", "Security"):
+            asked.append(_given_to(call, kind))
         if comes_from and comes_from not in ("Query", "Body"):
             continue
+        names = _inner_names(kind)
         if any(n in ("Request", "WebSocket", "UploadFile", "BackgroundTasks", "Response") for n in names):
             takes_raw_request = takes_raw_request or "Request" in names
             continue
-        model = next((n for n in names if n in models), None)
+        kinds = [n for n in dict.fromkeys(names) if n in models]
+        model = kinds[0] if kinds else None
         if model is not None and comes_from == "Query":      # its fields are the parameters
             query.update(models[model])
+            if models[model].unknown:
+                shape.hidden.add("query")
             continue
         if model is not None:
             nested = call is not None and any(k.arg == "embed" for k in call.keywords)
-            if shape.body is None and not nested:
+            one = len(kinds) == 1 or isinstance(kind, ast.Subscript) and _last(kind) == model             # Page[Order]
+            many = any(n in ("List", "list", "Sequence", "Set", "set", "Dict", "dict", "Tuple", "tuple", "Iterable") for n in names) and _last(kind) != model
+            if models[model].unknown or not one or many:
+                shape.body_open = True                       # one of several models, or a list of them
+                shape.hidden.add("body")
+            elif shape.body is None and not nested:
                 shape.body = dict(models[model])
+                shape.takes_more = models[model].takes_more
                 shape.source = model
             else:
                 shape.body_open = True  # two body models are nested under their names; not modelled
@@ -220,9 +434,18 @@ def handler_shape(func: ast.AST, path: str, models: Dict[str, Dict[str, bool]],
                 call is default and (not call.args or (
                     isinstance(call.args[0], ast.Constant) and call.args[0].value is Ellipsis))
                 and not any(k.arg == "default" for k in call.keywords))
-            query[arg.arg] = required
+            named = _query_name(arg, call)
+            if named is None:
+                shape.query_open = True                      # Query(alias=FROM)
+            else:
+                query[named] = required
         else:
             shape.hidden.add("body")     # a type this project does not define, which may be a body
+    for name in asked:
+        more = _asked_by(name.rpartition(".")[2], known or {}, models, aliases or {})
+        shape.query_open |= more is None
+        query.update({one: False for one in more or () if one not in query})
+        shape.may_read |= _A_TOKEN if more is not None and _READS_A_TOKEN.match(name.rpartition(".")[2]) else frozenset()
     shape.query = query
     if takes_raw_request:
         shape.body_open = True   # the handler can read anything from the raw request
@@ -230,11 +453,23 @@ def handler_shape(func: ast.AST, path: str, models: Dict[str, Dict[str, bool]],
         shape.hidden |= {"body", "query"}
     told = [kw.value for kw in decorator.keywords if kw.arg == "response_model"] or [getattr(func, "returns", None)]
     answers = _response_model(told[0], models)
-    if answers:
-        shape.response = sorted(models[answers])
+    as_written = not any((kw.arg or "").startswith(("response_model_by_alias", "response_model_include", "response_model_exclude")) for kw in decorator.keywords)
+    if answers and as_written and not models[answers].unknown and not models[answers].answers_more and not _answers_itself(func):
+        shape.response = sorted(models[answers].answered)
     else:
         shape.hidden.add("response")
     return shape
+
+
+def _answers_itself(func: ast.AST) -> bool:
+    """Whether a handler gives back a whole answer, which no model changes: return JSONResponse({"total": 3}). One for an error does not count."""
+    for node in ast.walk(func):
+        call = node.value if isinstance(node, ast.Return) else None
+        if isinstance(call, ast.Call) and _last(call.func).endswith("Response"):
+            status = next((k.value for k in call.keywords if k.arg == "status_code"), None)
+            if not (isinstance(status, ast.Constant) and isinstance(status.value, int) and status.value >= 300 or re.search(r"HTTP_[345]", _last(status))):
+                return True
+    return False
 
 
 # ── API spec ──────────────────────────────────────────────────────────────────
@@ -302,14 +537,18 @@ def _schema_fields(schema: object, spec: SpecFile, depth: int = 0) -> Optional[D
     if schema.get("type") == "array":
         return _schema_fields(schema.get("items"), spec, depth + 1)
     found: List[Dict[str, bool]] = []
+    required = {str(name) for name in schema.get("required") or []}
     if isinstance(schema.get("properties"), dict):
-        required = set(schema.get("required") or [])
-        found.append({str(name): name in required for name in schema["properties"]})
+        found.append({str(name): str(name) in required for name in schema["properties"]})
     for part in schema.get("allOf") or []:
         fields = _schema_fields(part, spec, depth + 1)
         if fields is not None:
             found.append(fields)
-    return {name: needed for fields in found for name, needed in fields.items()} if found else None
+        elif not isinstance(part, dict) or {"$ref", "oneOf", "anyOf", "allOf"} & set(part):
+            return None                                           # it may have any field
+        else:
+            required |= {str(name) for name in part.get("required") or []}
+    return {name: needed or name in required for fields in found for name, needed in fields.items()} if found else None
 
 
 def _json_schema(content):
@@ -688,7 +927,7 @@ def compare_spec_to_backend(name: str, spec: Shape, backend: Shape, where: str) 
                 "wrong_now", f"{name}: the backend requires {_list(required_unlisted)}, which the spec does not list",
                 "A client written from the spec will be refused.", where, "body", "spec", required_unlisted))
         unknown = set(spec.body) - set(backend.body)
-        if unknown:
+        if unknown and not backend.takes_more:
             out.append(ShapeFinding(
                 "likely", f"{name}: the spec lists {_list(unknown)}, which the backend does not accept",
                 f"The backend model `{backend.source}` has no such field, so the value is ignored or refused.",
@@ -710,8 +949,8 @@ def compare_spec_to_backend(name: str, spec: Shape, backend: Shape, where: str) 
                 "wrong_now",
                 f"{name}: the backend requires the query parameter {_list(required_unlisted)}, which the spec does not list",
                 "A client written from the spec will be refused.", where, "query", "spec", required_unlisted))
-        unknown = set(spec.query) - set(backend.query)
-        if unknown:
+        unknown = set(spec.query) - set(backend.query) - backend.may_read
+        if unknown and not backend.query_open:
             out.append(ShapeFinding(
                 "likely", f"{name}: the spec lists the query parameter {_list(unknown)}, which the backend does not read",
                 "The value is silently ignored.", where, "query", "backend", unknown))
@@ -729,6 +968,18 @@ def compare_spec_to_backend(name: str, spec: Shape, backend: Shape, where: str) 
     return out
 
 
+def as_the_backend_writes(call: Shape, backend: Shape) -> Shape:
+    """A request with its names as the backend writes them, for a frontend that turns cardToken into card_token on the way."""
+    def plain(name: str) -> str:
+        return name.replace("_", "").replace("-", "").lower()
+
+    def renamed(sent: Optional[Dict[str, bool]], wanted: Optional[Dict[str, bool]]) -> Optional[Dict[str, bool]]:
+        names = {plain(name): name for name in wanted or ()}
+        return {names.get(plain(name), name): value for name, value in sent.items()} if sent is not None else None
+
+    return replace(call, body=renamed(call.body, backend.body), query=renamed(call.query, backend.query))
+
+
 def compare_frontend_to_backend(name: str, call: Shape, backend: Shape, where: str) -> List[ShapeFinding]:
     out: List[ShapeFinding] = []
     if call.body is not None and backend.body is not None and not backend.body_open:
@@ -738,14 +989,14 @@ def compare_frontend_to_backend(name: str, call: Shape, backend: Shape, where: s
                 "wrong_now", f"{name}: the frontend does not send {_list(missing)}, which the backend requires",
                 "The request will be refused.", where, "body", "frontend", missing))
         unknown = set(call.body) - set(backend.body)
-        if unknown:
+        if unknown and not backend.takes_more:
             out.append(ShapeFinding(
                 "likely", f"{name}: the frontend sends {_list(unknown)}, which the backend does not accept",
                 f"The backend model `{backend.source}` has no such field, so what the user entered is dropped or refused.",
                 where, "body", "backend", unknown))
     if call.query is not None and backend.query is not None:
-        unknown = set(call.query) - set(backend.query)
-        if unknown:
+        unknown = set(call.query) - set(backend.query) - backend.may_read
+        if unknown and not backend.query_open:
             out.append(ShapeFinding(
                 "likely", f"{name}: the frontend sends the query parameter {_list(unknown)}, which the backend does not read",
                 "The value is silently ignored.", where, "query", "backend", unknown))

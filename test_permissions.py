@@ -114,6 +114,18 @@ def test_a_column_name_is_not_a_role_check(tmp_path):
     assert permissions.shown(model.routes[1], roles).roles == ["admin"]
 
 
+def test_a_check_that_nobody_can_judge_is_no_fact(tmp_path):
+    """The table says that a stranger must be refused, and something stands in front of the route that may do so."""
+    (tmp_path / "app.py").write_text("@app.delete('/notes/{note_id}')\n@of_our_own\ndef remove(note_id): ...\n@app.delete('/files/{file_id}')\ndef drop(file_id): ...\n")
+    report = app_audit.audit(app_audit.build_model(str(tmp_path)), policy=permissions.load(
+        "roles: [user]\nrules:\n  - {route: 'DELETE /notes/{id}', allow: [user]}\n  - {route: 'DELETE /files/{id}', allow: [user]}\n"))
+    said = "must refuse a caller who is not signed in, but the code shows no access check"
+    assert [f.title for f in report.of("wrong_now")] == [f"DELETE /files/{{file_id}} {said}"]
+    assert [f.detail for f in report.of("likely") if f.title == f"DELETE /notes/{{note_id}} {said}"] == [
+        "Allowed: user. Nothing on this route looks like an access check. `@of_our_own` may be one, and this audit cannot tell."]
+    assert "| DELETE /notes/{id} | refuse | allow | no | no access check seen |" in app_audit.render_markdown(report)
+
+
 def test_a_mistake_in_the_table_fails_the_audit(tmp_path):
     report = app_audit.audit(_model(tmp_path), policy=permissions.load("roles: [user]\nrules:\n  - {route: nope}\n"))
     assert not report.ok and report.of("wrong_now")[0].title == "The permissions file has a mistake"

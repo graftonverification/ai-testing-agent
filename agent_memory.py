@@ -57,7 +57,9 @@ import app_audit
 import audit_diff
 from browser_audit import without_ids
 
-FORMAT = "ata-agent-memory/2"        # 1 did not say what a run looked at
+FORMAT = "ata-agent-memory/3"
+EARLIER = {"ata-agent-memory/1": "did not write down what each run looked at",      # as in audit_diff.py
+           "ata-agent-memory/2": "did not read everything that this one reads"}
 KEEP = 50
 WRONG, FINE, NOT_RUN = "wrong", "fine", "not run"
 _WORST = {WRONG: 0, NOT_RUN: 1, "unclear": 2, "likely": 3, FINE: 4}
@@ -124,11 +126,13 @@ def load(path: Path) -> Memory:
         return Memory()
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         raise MemoryError_(f"the memory file {path} cannot be read: {str(exc)[:100]}") from exc
-    if isinstance(data, dict) and data.get("format") == "ata-agent-memory/1":
-        raise MemoryError_("the memory is from an earlier version, which did not write down what each run looked at. "
-                           f"Choose another file, or delete {path}")
+    made_by = data.get("format") if isinstance(data, dict) else None
+    if isinstance(made_by, str) and made_by in EARLIER:
+        raise MemoryError_(f"the memory is from an earlier version, which {EARLIER[made_by]}. Choose another file, or delete {path}")
+    if isinstance(made_by, str) and re.fullmatch(r"ata-agent-memory/\d+", made_by) and made_by != FORMAT:
+        raise MemoryError_(f"the memory is from a newer version of this tool. Update the tool, or choose another file than {path}")
     if not isinstance(data, dict) or data.get("format") != FORMAT:
         raise MemoryError_(f"{path} is not an agent memory file. Choose another file, or delete this one")
     runs, faults, read = data.get("runs"), data.get("faults"), data.get("read")

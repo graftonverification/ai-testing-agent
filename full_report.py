@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import List, Optional
 
 import app_audit
+from app_audit import safe
 
 _GROUPS = [
     ("wrong_now", "Wrong now", "A fault that exists today."),
@@ -95,6 +96,7 @@ def build(app_path: str, audit_report: app_audit.AuditReport, browser=None, trac
     report.not_examined += [f"Source: {n}" for n in audit_report.not_examined
                             if not n.startswith(("Permissions: no table", "Requirements: none were given"))]
     report.not_done += [f"Read the source: {line}" for line in app_audit.named(model.unread())]
+    report.not_done += [f"Compare the layers: {line}" for line in model.not_compared()]
 
     # Requirements against code.
     tests_by_requirement = dict(trace.covered) if trace is not None else {}
@@ -217,7 +219,7 @@ def render_markdown(report: FullReport, extra: Optional[List[str]] = None) -> st
         "",
     ]
     if report.not_done:
-        lines += ["Asked for, and not carried out:", ""] + [f"- {item}" for item in report.not_done] + [""]
+        lines += ["Asked for, and not carried out:", ""] + [f"- {safe(item)}" for item in report.not_done] + [""]
     lines += [
         "| | Count |",
         "|---|---|",
@@ -236,14 +238,14 @@ def render_markdown(report: FullReport, extra: Optional[List[str]] = None) -> st
         items = report.of(key)
         lines += [f"## {title} ({len(items)})", "", meaning, ""]
         for item in items:
-            where = f" `{item.where}`" if item.where else ""
-            lines += [f"- **{item.title}**", f"  {item.source}. {item.detail}{where}"]
+            where = safe(f" `{item.where}`") if item.where else ""
+            lines += [f"- **{safe(item.title)}**", f"  {item.source}. {safe(item.detail)}{where}"]
         if not items:
             lines.append("- None found.")
         lines.append("")
     if report.requirement_rows:
         lines += ["## Requirements", "", "| Requirement | Linked to | Checked in code | Result | Tests |", "|---|---|---|---|---|"]
-        lines += ["| " + " | ".join(row) + " |" for row in report.requirement_rows]
+        lines += ["| " + " | ".join(safe(cell).replace("|", "\\|") for cell in row) + " |" for row in report.requirement_rows]
         lines.append("")
     if report.permissions_table:
         lines += ["## Permissions", ""] + report.permissions_table
@@ -251,7 +253,7 @@ def render_markdown(report: FullReport, extra: Optional[List[str]] = None) -> st
         lines += extra
     lines += ["## Not examined", ""]
     lines += [f"- {p.name}: not run. {p.summary}" for p in report.parts if not p.ran]
-    lines += [f"- {n}" for n in report.not_examined]
+    lines += [f"- {safe(n)}" for n in report.not_examined]
     lines += [
         "",
         "## How to read this report",
@@ -284,7 +286,7 @@ th{background:#f1f1f1}
 
 
 def _inline(text: str) -> str:
-    text = html.escape(text, quote=False)
+    text = html.escape(html.unescape(text), quote=False)
     text = re.sub(r"`([^`]+)`", r"<code>\1</code>", text)
     return re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", text)
 
@@ -303,7 +305,7 @@ def to_html(markdown: str, title: str = "Application audit report") -> str:
         elif line.startswith("|"):
             rows = []
             while i < len(lines) and lines[i].startswith("|"):
-                rows.append([c.strip() for c in lines[i].strip().strip("|").split("|")])
+                rows.append([c.strip().replace("\\|", "|") for c in re.split(r"(?<!\\)\|", lines[i].strip())[1:-1]])
                 i += 1
             head, body = rows[0], [r for r in rows[2:]]
             out.append('<div class="scroll"><table><thead><tr>' + "".join(f"<th>{_inline(c)}</th>" for c in head)

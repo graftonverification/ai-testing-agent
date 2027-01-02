@@ -91,14 +91,15 @@ def test_the_same_finding_twice_counts_twice():
 def test_a_bad_baseline_is_refused():
     whole = json.loads(audit_diff.to_json(app_audit.AuditReport(app_audit.AppModel(""))))
     assert audit_diff.load(json.dumps(whole)).findings == []
-    for text in ("not json", "{}", json.dumps({**whole, "format": 99}),
+    for text in ("not json", "{}", json.dumps({**whole, "format": 99}), json.dumps({**whole, "format": []}),
                  json.dumps({**whole, "findings": [{"title": "x"}]}), json.dumps({**whole, "skipped": None}),
                  json.dumps({**whole, "layers": {"backend routes": "many"}}), json.dumps({**whole, "asked": ["what"]}),
-                 json.dumps({k: v for k, v in whole.items() if k != "read"})):
+                 json.dumps({k: v for k, v in whole.items() if k != "read"}), "[" * 100_000):
         with pytest.raises(audit_diff.BaselineError):
             audit_diff.load(text)
-    with pytest.raises(audit_diff.BaselineError, match="did not write down what it could not read. Save it again"):
-        audit_diff.load(json.dumps({"format": 1, "findings": []}))
+    for earlier, reason in ((1, "did not write down what it could not read"), (2, "did not read everything that this one reads")):
+        with pytest.raises(audit_diff.BaselineError, match=f"{reason}. Save it again"):
+            audit_diff.load(json.dumps({**whole, "format": earlier}))
 
 
 def _broken(app):
@@ -130,12 +131,24 @@ def _no_backend(app):
     shutil.rmtree(app / "backend")
 
 
+def _link_to_outside(app):
+    (app / "backend" / "app.py").rename(app.parent / "outside.py")
+    (app / "backend" / "app.py").symlink_to(app.parent / "outside.py")
+
+
+def _pipe(app):
+    (app / "backend" / "app.py").unlink()
+    os.mkfifo(app / "backend" / "app.py")      # reading it would wait for somebody who writes
+
+
 @pytest.mark.parametrize("change_it, named", [
     (_broken, "`backend/app.py`: could not be parsed as Python."),
     (_too_large, "`backend/app.py`: larger than 1 MB."),
     (_locked, "`backend/app.py`: could not be read."),
     (_locked_folder, "`backend`: a folder that could not be opened."),
     (_dead_link, "`backend/app.py`: could not be read."),
+    (_link_to_outside, "`backend/app.py`: a link to a place outside this folder."),
+    (_pipe, "`backend/app.py`: not a regular file."),
     (_broken_spec, "`openapi.yaml`: an API spec that could not be parsed."),
     (_no_backend, "No backend routes were found. There were 5 before, so every check that needs them was skipped."),
 ])
@@ -155,6 +168,14 @@ def test_what_could_not_be_examined_is_not_called_fixed(tmp_path, change_it, nam
     assert text.splitlines()[2].startswith("**Not fully compared, so this is not a pass.**")
     assert f"- {named}" in text.replace("\\", "/") and "## Fixed" not in text
     assert f"## Not found this time, and perhaps not fixed ({len(change.gone)})" in text
+
+
+def test_an_application_that_never_had_a_route_is_not_told_so_at_every_change(tmp_path):
+    (tmp_path / "web.js").write_text("fetch('/orders');\n")
+    before = audit_diff.load(audit_diff.to_json(_report(tmp_path)))
+    (tmp_path / "web.js").write_text("fetch('/orders');\nconsole.log('more');\n")
+    change = audit_diff.compare(_report(tmp_path), before)
+    assert change.ok and "how the layers fit together (no backend route was found)" in audit_diff.render_markdown(change)
 
 
 def test_a_new_file_that_cannot_be_read_is_not_a_pass_either(tmp_path):
@@ -478,7 +499,7 @@ def test_command_line(tmp_path):
                               capture_output=True, text=True, cwd=str(HERE))
 
     saved = run("--save", str(base))
-    assert saved.returncode == 1 and json.loads(base.read_text())["format"] == 2, "the full audit still reports its faults"
+    assert saved.returncode == 1 and json.loads(base.read_text())["format"] == audit_diff.FORMAT, "the full audit still reports its faults"
     same = run("--baseline", str(base))
     assert same.returncode == 0 and "No change in the audit" in same.stdout, "known faults do not fail a change"
     (app / "frontend" / "src" / "api.js").write_text(
@@ -498,3 +519,7 @@ def test_command_line(tmp_path):
         assert base.read_text() == good
     run("--save", str(base))                       # saying so on purpose is possible
     assert run("--baseline", str(base)).returncode == 0
+    # A report that cannot be written must not end like an audit that found a fault (1).
+    for option in ("--save", "--output"):
+        lost = run(option, str(tmp_path / "no such folder" / "file"))
+        assert lost.returncode == 2 and "Cannot write" in lost.stdout and "Traceback" not in lost.stderr

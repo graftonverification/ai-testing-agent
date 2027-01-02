@@ -145,36 +145,69 @@ python cli.py audit examples/audit-demo    # a small sample with planted problem
 ```
 
 `audit` reads the source and needs no model and no running application. It finds backend
-routes (FastAPI, Flask, Express), frontend requests (`fetch`, `axios` and what is made with
-`axios.create` or `ky.create`), OpenAPI specs and database tables (SQL `CREATE TABLE` in `.sql`
-files or Python strings, SQLAlchemy models), then reports where they disagree:
+routes (FastAPI, Flask, Express and its relatives, route files of Next.js; in Python also those that
+a call registers or a class answers, such as `add_url_rule` and `MethodView`), frontend requests
+(`fetch`, `axios`, `useSWR`, what is made with `axios.create` or `ky.create`, and helpers of the
+application's own around them), OpenAPI specs and database tables (SQL `CREATE TABLE` in `.sql`
+files or Python strings with what `ALTER TABLE` changes later, SQLAlchemy and SQLModel models,
+`schema.prisma`), then reports where they disagree:
 
 - **Wrong now:** the frontend calls a route that does not exist; the spec documents an
   operation nobody implemented; the spec says a route needs authentication and the code
   shows no check.
   For Python backends it also follows each handler to the SQL and SQLAlchemy or SQLModel
   calls it makes, and reports code that uses a table or column the database does not define.
-  JavaScript and TypeScript backends are read more roughly: Prisma calls and SQL strings.
+  JavaScript and TypeScript backends are read more roughly: SQL strings, and Prisma calls, whose
+  names are not compared with the schema.
   For FastAPI backends it compares request bodies, query parameters and responses: a field
   the backend requires that the frontend does not send or the spec does not list, and a
   response field the spec promises that the backend does not return. Frontend bodies are
   read from object literals and from TypeScript types.
-- **Likely to go wrong:** a field the frontend sends or the spec lists that the backend
-  ignores; a response field the spec does not mention; a route that changes data with no visible access check; a row
-  fetched by id with no sign that the caller owns it; SQL built by inserting a function
-  argument into the text; a GET that changes data; a route missing from the spec; a table with no primary
-  key; an `_id` column with no foreign key.
+- **Likely to go wrong:** a request whose router is mounted nowhere, although the application
+  mounts its others by name; a field the frontend sends or the spec lists that the backend
+  ignores; a response field the spec does not mention; a route that changes data with no visible
+  access check, or with one that lets strangers through; a row fetched by id with no sign that the
+  caller owns it; SQL built by inserting a function argument into the text; a GET that changes
+  data; a route missing from the spec; a table with no primary key; an `_id` column with no
+  foreign key.
 - **Unclear:** things the audit could not decide, for a person to look at. For example a
   frontend request whose address, server or method is not written in the source.
-- **Not examined:** stated every time, including any layer it did not find.
+- **Not examined:** stated every time, including any layer it did not find. If it found no
+  backend route, it says that nothing could be compared, and that this is not a pass.
+
+A router of Express, FastAPI or Flask is followed to the place that mounts it, for its address and
+for the checks that stand in front of it. A check counts when it is a middleware, a decorator or a
+dependency, or when the handler itself asks who the caller is, also through a function of the
+project. The code of a check is read where it is part of the project: `requireAuth` does not
+count when it turns nobody away, as a `current_user` that hands back `None` or a middleware that
+always calls `next()`, and the handler never looks at what it found out. `Depends(HTTPBearer())`
+alone does not count either: it only wants to have a token, and nothing looks whether it is a valid
+one. A check of a library is known by its name only. "Shows no access check" is stated as a fact only when everything a request
+passes on its way was found and read. If something on the way may be a check and nobody can tell,
+the finding is "likely" and names it. A route that changes data and is seen first by a
+`middleware.ts` or `proxy.ts` that looks at the caller is "unclear".
+
+What a library answers, such as the sign-in routes of NextAuth or fastapi-users, is listed under "Not
+examined", and a request for it is no missing route. So is a backend that this audit cannot read.
 
 The address of a request may be put together: `'/orders/' + id`, a template text with a
 constant of the same file in it, or a path behind the `baseURL` of a client. A request to
 another server by name is left out, and the report says how many there were. If a setting names
 the server of a client, nothing about its requests is "wrong now", because they may go to
-another backend. Of a client made with `ky`, only the address and the method are compared, not
-what it sends. If no route shows the base address of a client, such as `/backend`, and the rest
-of the address fits a route, the audit takes it for a word that the development server removes.
+another backend, unless most of what this client asks for has a route here. A request for a file
+in a `public` or `static` folder needs no route. Of a client made with `ky`, only the address and
+the method are compared, not what it sends. If no route shows the base address of a client, such as
+`/backend`, and the rest of the address fits a route, the audit takes it for a word that the
+development server removes.
+
+Know these limits. A check inside a handler counts wherever it stands, also behind the change that
+it should prevent. `/v1/orders` and `/v2/orders` are one address to this audit. Words on a page that
+look like a request, such as `fetch('/orders')` in a manual, are read as one. `useFetch` of Nuxt is
+not read. Tables that TypeORM, Sequelize, Django or peewee describe are not read either: where an
+application has such models, a table that is missing is "unclear". Of a function that Netlify or
+Vercel runs, only the address is read. What nginx or Caddy takes away from an address is read, and
+what other proxies do is not. Query parameters are compared for FastAPI only. And exit code 0 means that nothing was found wrong, not that everything could be told: read
+"Unclear" and "Not examined" too.
 
 Add your requirements to check the code against them:
 
@@ -330,8 +363,9 @@ to another line or another file is not new. A finding that is gone counts as fix
 this audit could have shown it again: it read everything the earlier one read, the change did
 not just hide the code behind it, and the requirement or rule behind the finding is still
 there. If something that could be read before cannot be read now,
-the report says so and it exits 3: that is not a pass. `docs/audit-on-pull-requests.md` has a
-GitHub Actions example.
+the report says so and it exits 3: that is not a pass. A baseline saved by an earlier version is
+refused with exit code 2: save it again. `docs/audit-on-pull-requests.md` has a GitHub Actions
+example.
 
 ### In a real browser
 
@@ -459,10 +493,11 @@ CPU. That is why every proposal needs a person's confirmation.
 How well this works on code we did not write is recorded honestly in
 `docs/real-code-trial.md`, and checked on every change by `python trials/planted_faults.py`.
 
-It exits 1 when there is a "wrong now" finding, and 3 when there is none but a source file
-could not be read, or there was no source it can read. It compares the layers with each other; it reads data access but not the
-rest of the handler logic, and does not know your requirements, so a clean result means the
-layers agree, not that the product is right.
+It exits 1 when there is a "wrong now" finding, and 3 when there is none but that is no pass: a
+source file could not be read, there was no source it can read, or it found no backend route. It
+exits 2 when it is given something wrong, or when the report cannot be written. It compares the
+layers with each other; it reads data access but not the rest of the handler logic, and does not
+know your requirements, so a clean result means the layers agree, not that the product is right.
 
 From an OpenAPI spec (auto-detected by `.yaml` extension):
 

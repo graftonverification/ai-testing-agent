@@ -1,6 +1,7 @@
 """One report from every check."""
 
 import datetime
+import re
 import subprocess
 import sys
 from html.parser import HTMLParser
@@ -149,6 +150,24 @@ def test_html_is_self_contained_and_escapes_what_it_is_given():
     assert "script" not in parsed.tags and "&lt;script&gt;alert(1)&lt;/script&gt;" in page
     assert "<code>code&lt;i&gt;</code>" in page and 'name="viewport"' in page
     assert parsed.tags.count("table") == len([x for x in markdown.splitlines() if x.startswith("|---")]) and parsed.tags.count("h2") == markdown.count("\n## ")
+
+
+def test_names_of_an_application_cannot_change_the_report(tmp_path):
+    """A route, a table and a requirement may have any name. It stays text: no picture, no link, no new line and no new column."""
+    (tmp_path / "app.py").write_text("@app.delete('/a[x](http://elsewhere.example)<img src=x>|b')\ndef drop():\n    db.execute('DELETE FROM orders')\n")
+    (tmp_path / "requirements.md").write_text("REQ-1 Orders | and <b>more</b> ![picture](http://elsewhere.example) are deleted by DELETE /gone.\n")
+    requirements = traceability.extract_requirements((tmp_path / "requirements.md").read_text())
+    audit = app_audit.audit(app_audit.build_model(str(tmp_path)), requirements)
+    for markdown in (app_audit.render_markdown(audit), full_report.render_markdown(full_report.build(str(tmp_path), audit))):
+        parsed = _Check(full_report.to_html(markdown))
+        assert parsed.open == [] and parsed.external == [] and not {"img", "b", "a"} & set(parsed.tags)
+        outside = re.sub(r"`[^`]+`", "", markdown)
+        assert "](" not in outside and "<img" not in outside and "<b>" not in outside
+        lines = markdown.splitlines()
+        for at, row in enumerate(lines):
+            if row.startswith("| REQ-1"):
+                under = next(line for line in reversed(lines[:at]) if line.startswith("|---"))
+                assert len(re.split(r"(?<!\\)\|", row)) == under.count("|") + 1
 
 
 def test_command_line(tmp_path):
