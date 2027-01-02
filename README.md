@@ -145,11 +145,12 @@ python cli.py audit examples/audit-demo    # a small sample with planted problem
 ```
 
 `audit` reads the source and needs no model and no running application. It finds backend
-routes (FastAPI, Flask, Express and its relatives, route files of Next.js), frontend requests
+routes (FastAPI, Flask, Express and its relatives, route files of Next.js; in Python also those that
+a call registers or a class answers, such as `add_url_rule` and `MethodView`), frontend requests
 (`fetch`, `axios`, `useSWR`, what is made with `axios.create` or `ky.create`, and helpers of the
 application's own around them), OpenAPI specs and database tables (SQL `CREATE TABLE` in `.sql`
-files or Python strings, SQLAlchemy and SQLModel models, `schema.prisma`), then reports where
-they disagree:
+files or Python strings with what `ALTER TABLE` changes later, SQLAlchemy and SQLModel models,
+`schema.prisma`), then reports where they disagree:
 
 - **Wrong now:** the frontend calls a route that does not exist; the spec documents an
   operation nobody implemented; the spec says a route needs authentication and the code
@@ -179,8 +180,9 @@ for the checks that stand in front of it. A check counts when it is a middleware
 dependency, or when the handler itself asks who the caller is, also through a function of the
 project. The code of a check is read where it is part of the project: `requireAuth` does not
 count when it turns nobody away, as a `current_user` that hands back `None` or a middleware that
-always calls `next()`, and the handler never looks at what it found out. A check of a library is
-known by its name only. "Shows no access check" is stated as a fact only when everything a request
+always calls `next()`, and the handler never looks at what it found out. `Depends(HTTPBearer())`
+alone does not count either: it only wants to have a token, and nothing looks whether it is a valid
+one. A check of a library is known by its name only. "Shows no access check" is stated as a fact only when everything a request
 passes on its way was found and read. If something on the way may be a check and nobody can tell,
 the finding is "likely" and names it. A route that changes data and is seen first by a
 `middleware.ts` or `proxy.ts` that looks at the caller is "unclear".
@@ -201,7 +203,10 @@ development server removes.
 Know these limits. A check inside a handler counts wherever it stands, also behind the change that
 it should prevent. `/v1/orders` and `/v2/orders` are one address to this audit. Words on a page that
 look like a request, such as `fetch('/orders')` in a manual, are read as one. `useFetch` of Nuxt is
-not read. And exit code 0 means that nothing was found wrong, not that everything could be told: read
+not read. Tables that TypeORM, Sequelize, Django or peewee describe are not read either: where an
+application has such models, a table that is missing is "unclear". Of a function that Netlify or
+Vercel runs, only the address is read. What nginx or Caddy takes away from an address is read, and
+what other proxies do is not. Query parameters are compared for FastAPI only. And exit code 0 means that nothing was found wrong, not that everything could be told: read
 "Unclear" and "Not examined" too.
 
 Add your requirements to check the code against them:

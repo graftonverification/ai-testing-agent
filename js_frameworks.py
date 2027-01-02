@@ -358,6 +358,8 @@ _ROUTER_GIVEN = re.compile(r"(?:\bexport\s+default|\bmodule\.exports\s*=)\s*(?:n
 _PREFIXED = re.compile(r"(?<![\w$.])(" + _NAME + r")\s*\.\s*prefix\(\s*(['\"`])(/[^'\"`\n]*)\2")
 _USE = re.compile(r"(?<![\w$.])(?:this\s*\.\s*)?(" + _NAME + r")\s*\.\s*(use|route|all)\s*(?=\()")
 _APOLLO = re.compile(r"\.\s*applyMiddleware\s*\(\s*(?=\{)")
+# process.env.BASE_PATH || '/shop': what it is when nobody sets another one.
+_IF_NOT_SET = re.compile(r"\A(?:process\.env|import\.meta\.env|env|config|settings)\b[\w$.?!]*(?:\[['\"]\w+['\"]\])?\s*(?:\|\||\?\?)\s*(?=['\"`])")
 _PLUGIN = re.compile(r"\.\s*register\s*\([^;{}]{0,300}\{[^{}]{0,300}\bprefix\b")
 # What an application calls itself. Its routes have no address in front of them.
 _WHOLE_APPLICATION = {"app", "server", "application"}
@@ -410,7 +412,7 @@ def _links(source: str) -> Tuple[Tuple[str, str, int, int, bool], ...]:
 
 def addresses_of(path: str) -> List[str]:
     """The addresses that a path of Express, Koa or Hono stands for: /tags/:name? is /tags and /tags/:name, /files/* takes the rest."""
-    path = re.sub(r"(:\w+)(?:\((?:[^()]|\([^()]*\))*\)|\{[^{}]*\})", r"\1", path)            # /:id(\\d+), /:id{[0-9]+}
+    path = re.sub(r"(:\w+)(?:\((?:[^()]|\([^()]*\))*\)|\{(?!/)[^{}]*\})", r"\1", path)       # /:id(\\d+), /:id{[0-9]+}
     path = re.sub(r"(?:/?\{/?\*\w*\}|/?\(\.\*\)|/?\*\w*)$", "/{rest...}", path)               # /files/*, /*splat, {/*rest}
     optional = re.search(r"/:\w+\?|\{(/[^{}]*)\}", path)
     if not optional or len(path) > 400:
@@ -431,6 +433,8 @@ class Declared(NamedTuple):
 
 _PLAIN = re.compile(r"(?<![\w$])(" + _NAME + r")\s*\.\s*(get|post|put|patch|delete)\s*(?:<[^()]{0,200}>)?\s*(?=\(\s*['\"`]/)", re.IGNORECASE)
 _ITS_ADDRESS = re.compile(r"\(\s*(['\"`])(/[^'\"`]*)\1\s*,")
+_ITS_NAME_FIRST = re.compile(r"\(\s*(['\"`])[^'\"`/\n]+\1\s*,\s*(['\"`])(/[^'\"`\n]*)\2\s*,")      # Koa: router.get('boards.list', '/boards', list)
+_PLAIN_NAMED = re.compile(r"(?<![\w$])(" + _NAME + r")\s*\.\s*(get|post|put|patch|delete|del|all)\s*(?=\(\s*['\"`][^'\"`/\n]+['\"`]\s*,\s*['\"`]/)", re.IGNORECASE)
 _CHAIN = re.compile(r"(?<![\w$.])(?:this\s*\.\s*)?(" + _NAME + r")\s*\.\s*route\s*\(\s*(['\"`])(/[^'\"`\n]*)\2\s*\)")
 _LINK = re.compile(r"\s*\.\s*(get|post|put|patch|delete|all)\s*(?=\()")
 
@@ -443,13 +447,15 @@ def declared(source: str) -> List[Declared]:
     begins = [begin for begin, _ in texts]
 
     def add(name: str, how: str, at: int, paren: int) -> None:
-        address = _ITS_ADDRESS.match(source, paren)
+        named = _ITS_NAME_FIRST.match(source, paren) if of_koa else None
+        address = named or _ITS_ADDRESS.match(source, paren)
         inside = bisect.bisect_right(begins, at) - 1
         if address and paren not in found and not (inside >= 0 and at < texts[inside][1]):      # "app.get('/x', list)" in a text declares nothing
-            given = shapes.arguments_of(source, paren)[1:] or [source[address.end():].split("\n", 1)[0]]
-            found[paren] = Declared(name, how.upper().replace("ALL", ""), address.group(2), at, given, shapes._balanced(source, paren) or given[0])
+            given = shapes.arguments_of(source, paren)[2 if named else 1:] or [source[address.end():].split("\n", 1)[0]]
+            found[paren] = Declared(name, {"ALL": "", "DEL": "DELETE"}.get(how.upper(), how.upper()), address.group(3 if named else 2), at, given, shapes._balanced(source, paren) or given[0])
 
-    for m in _PLAIN.finditer(source):
+    of_koa = re.search(r"['\"`](?:koa|@koa)[-/]?router['\"`]", source) is not None
+    for m in [*_PLAIN.finditer(source), *(_PLAIN_NAMED.finditer(source) if of_koa else ())]:
         add(m.group(1), m.group(2), m.start(2), m.end())
     several: List[Declared] = []
     for name, how, at, paren, _ in _links(source):
@@ -458,8 +464,8 @@ def declared(source: str) -> List[Declared]:
         elif how == "on":                                          # app.on(['GET', 'POST'], '/api/auth/*', handler) of Hono
             given = shapes.arguments_of(source, paren)
             addresses = re.findall(r"['\"`](/[^'\"`\n]*)['\"`]", given[1]) if len(given) > 2 and re.match(r"\[?\s*['\"`]/", given[1]) else []
-            several += [Declared(name, method, address, at, given[2:], shapes._balanced(source, paren))
-                        for method in METHODS if addresses and re.search(r"['\"`]" + method + r"['\"`]", given[0]) for address in addresses]
+            several += [Declared(name, method, address, at, given[2:], shapes._balanced(source, paren)) for method in METHODS
+                        if addresses and re.search(r"['\"`]" + method + r"['\"`]", given[0]) for address in addresses if not ("*" in address and takes_next(given[-1]))]
     for m in _CHAIN.finditer(source):
         link, before = _LINK.match(source, m.end()), []           # what .all(...) puts in front of the others
         while link and link.end() in _ends(source):
@@ -698,7 +704,7 @@ class Routers:
             if address.startswith("@inertiajs/") or name.lower() in ("api", "routes") and (
                     made is None or made[0] != file and made[1] not in self.made[made[0]] and (made[1] or not self.made[made[0]])):
                 none.add(name)
-        return none
+        return none | {m.group(1) for m in BY_A_HOOK.finditer(self._modules.sources[file])}
 
     def forgotten(self, router: Key) -> bool:
         """Whether nothing mounts this router, although the application mounts its others, each by its name."""
@@ -772,7 +778,7 @@ class Routers:
         """The addresses that app.use() is told, and what else it is given."""
         first = given[0]
         listed = [part.strip() for part in shapes._split_top(first[1:-1], ",") if part.strip()] if first.startswith("[") else [first]
-        found = [_spelled(part, known) for part in listed]
+        found = [_spelled(_IF_NOT_SET.sub("", part), known) for part in listed]
         if found and None not in found:
             return [re.sub(r"/?[{(]?\.?\*.*$", "", path or "") for path in found], given[1:]      # /admin/* is all behind /admin
         unknown = first[0] in "`'\"" or len(shapes._split_top(first, "+")) > 1 or re.fullmatch(
@@ -841,6 +847,11 @@ class Routers:
     def libraries(self) -> Dict[str, str]:
         """The addresses behind which something else answers every request, and what: {'/graphql': '`graphqlHandler` in `app.ts`'}."""
         return {join(front.path, path): who for router, path, who in self._libraries for front in self.fronts(router) or []}
+
+
+def takes_next(part: str) -> bool:
+    """Whether a function in place is given `next`, so that it may hand a request on: async (c, next) => {...}."""
+    return _INLINE.match(part) is not None and re.search(r"\bnext\b", part.split("=>", 1)[0].split("{", 1)[0]) is not None
 
 
 def hands_on(part: str) -> bool:
@@ -931,10 +942,55 @@ def base_paths(modules: Modules) -> List[str]:
     return [m.group(2).rstrip("/") for file, source in modules.sources.items() if _NEXT_SETTINGS.search(file) for m in _BASE_PATH.finditer(source)]
 
 
+# What a hook of React or Vue gives: const api = useApi();
+BY_A_HOOK = re.compile(r"(?<![\w$.])(?:const|let|var)\s+(" + _NAME + r")\s*(?::[^=;\n]{0,120})?=\s*(use[A-Z][\w$]*)\s*(?:<[^()]{0,200}>)?\(")
 _BUILD_SETTINGS = re.compile(r"(?:^|/)(?:vite|vue|nuxt|webpack|craco|rsbuild|rspack|svelte)\.config\.[cm]?[jt]s$")
 _PROXY = re.compile(r"\bproxy\s*:\s*(?=\{)")
 _PROXY_MADE = re.compile(r"\b(?:createProxyMiddleware|proxy)\s*\(\s*(['\"`])(/[^'\"`\n]*)\1|\bpathFilter\s*:\s*(['\"`])(/[^'\"`\n]*)\3"
                          r"|\.\s*use\(\s*(['\"`])(/[^'\"`\n]*)\5\s*,\s*(?:createProxyMiddleware|proxy)\s*\(")
+
+
+# Files of Netlify and Vercel, each of which answers at an address of its own.
+_NETLIFY = re.compile(r"(?:^|/)netlify/(?:edge-)?functions/([\w-]+)(?:/(?:index|\1))?\.[cm]?[jt]sx?$")
+_VERCEL = re.compile(r"^((?:[^/]+/)*?)api/((?:[^/]+/)*[^/]+)\.[cm]?[jt]s$")
+_ANSWERS = re.compile(r"\bexport\s+default\s+(?:async\s+)?(?:function\b\s*\w*\s*\(|\()\s*_?(?:req|request|context|event)\b|\bmodule\s*\.\s*exports\s*=\s*(?:async\s*)?(?:function\b\s*\w*\s*)?\(\s*_?(?:req|request|event)\b"
+                      r"|\bexport\s+(?:async\s+)?(?:function|const)\s+(?:GET|POST|PUT|PATCH|DELETE|handler)\b|\bexports\s*\.\s*handler\s*=|\bexport\s+default\s+handler\b|\bVercelRequest\b")
+_ITS_PATH = re.compile(r"\bexport\s+const\s+config\b[^=]*=\s*\{[^{}]*?\bpath\s*:\s*(\[[^\]]*\]|['\"`][^'\"`]+['\"`])")
+
+
+def functions(modules: Modules) -> Dict[str, Tuple[str, str]]:
+    """The addresses that functions of Netlify and Vercel answer, with the file of each, and the folder that api/ stands in:
+    /.netlify/functions/contact is netlify/functions/contact.js, and /api/contact is api/contact.ts."""
+    found: Dict[str, Tuple[str, str]] = {}
+    for file, source in modules.sources.items():
+        netlify, vercel = _NETLIFY.search(file), _VERCEL.search(file)
+        if not (netlify or vercel) or next_address(file) or not _ANSWERS.search(source):
+            continue
+        told = _ITS_PATH.search(source) if netlify else None
+        if told:
+            found.update({re.split(r"[*:]", address)[0].rstrip("/") or "/": (file, "") for _, address in re.findall(r"(['\"`])(/[^'\"`]*)\1", told.group(1))})
+        if netlify:
+            found["/.netlify/functions/" + netlify.group(1)] = (file, "")
+        elif vercel:
+            path = re.sub(r"\[(?!\.)([^\]]+)\]", r"{\1}", re.sub(r"(?:^|/)index$|/?\[\.\.\.[^\]]+\]$", "", vercel.group(2)))
+            found[("/api/" + path).rstrip("/")] = (file, vercel.group(1))
+    return found
+
+
+# location /inventory/ { proxy_pass http://inventory:8000/; }: a path behind the server takes the place of /inventory/.
+_LOCATION = re.compile(r"\blocation\s+(?:=\s*|\^~\s*)?(/[^\s{~]*)\s*\{([^{}]*)\}")
+_TO_PATH = re.compile(r"\bproxy_pass\s+https?://[^\s;/]+(/[^\s;$]*)\s*;")
+_REWRITTEN = re.compile(r"\brewrite\s+\^(/[\w./-]+?)/?\(\.\*\)\$?\s+(/[\w./-]*?)/?\$1\s+break\s*;")
+_CADDY = re.compile(r"\bhandle_path\s+(/[\w./-]+?)/?\*\s*\{[^{}]*\breverse_proxy\b")
+
+
+def taken_away(settings_of_a_server: str) -> Dict[str, str]:
+    """What nginx and Caddy put in the place of the beginning of an address: {'/inventory': ''} when /inventory/items arrives as /items."""
+    plain = re.sub(r"(?m)#.*$", "", settings_of_a_server)
+    found = {m.group(1).rstrip("/"): behind.group(1).rstrip("/") for m in _LOCATION.finditer(plain) for behind in [_TO_PATH.search(m.group(2))] if behind}
+    found.update({m.group(1).rstrip("/"): m.group(2).rstrip("/") for m in _REWRITTEN.finditer(plain)})
+    found.update({m.group(1).rstrip("/"): "" for m in _CADDY.finditer(plain)})
+    return {front: behind for front, behind in found.items() if front and front != behind}
 
 
 def proxied(modules: Modules) -> Dict[str, str]:
@@ -1456,6 +1512,16 @@ def ways(modules: Modules) -> Dict[str, Ways]:
                 text = shapes._ONE_TEXT.fullmatch(asked)
                 named = text.group(2) if text else "${" + re.split(r"\s*(?:\|\||\?\?)", asked)[0].strip("!") + "}" if asked else ""
                 own[file][m.group(1)] = re.sub(r"^\$\{this\.[^}]*\}", lambda _: named, front) if named else front, sends
+    hooks: Dict[Key, Tuple[str, bool]] = {}                       # function useApi() { ...; return { get: (path) => call('GET', path), ... }; }
+    for file, functions in helpers.functions.items():
+        for function in functions:
+            back = re.search(r"\breturn\s*(?=\{)", function.code) if re.match(r"use[A-Z]", function.name) else None
+            sent = _object_sent(file, modules.sources[file], function.body + back.end(), helpers.known(file), modules) if back else None
+            if back and sent:
+                begin = function.body + back.end()
+                hooks[file, function.name] = sent
+                bodies[file].append(range(begin, _ends(modules.sources[file]).get(begin, begin)))
+                used |= helpers.called_in(file, shapes._balanced(modules.sources[file], begin))
     handed_on = {file: helpers.known(file) for file in modules.sources if "useSWR" in modules.sources[file]}
     helpers.keep(used)
     found = {}
@@ -1467,6 +1533,10 @@ def ways(modules: Modules) -> Dict[str, Ways]:
             made = modules.inside(file, name)
             if made and made[0] != file and made[1] in own[made[0]]:
                 objects[name] = own[made[0]][made[1]]
+        for m in BY_A_HOOK.finditer(modules.sources[file]):
+            made = modules.inside(file, m.group(2)) if hooks else None
+            if made in hooks:
+                objects[m.group(1)] = hooks[made]
         mine = [helpers.places[key] for key in helpers.made if key[0] == file]
         found[file] = Ways(sent, objects, [place for places, _ in mine for place in places],
                            [range(f.at, f.body + len(f.code)) for _, f in mine] + bodies[file], handed_on.get(file, {}))

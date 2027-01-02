@@ -392,11 +392,11 @@ more fix (a row found with a query and then deleted). These three are missed:
 These three applications have now been used to improve the audit, so they are no longer a fair
 test of it. The next ones will be. They are not part of the check in CI.
 
-## Two reviews of that part
+## Three reviews of that part
 
-Two reviewers who had not written the part about Express, Next.js and Prisma then tried to break it.
-Both were AI models, and they wrote 671 small applications for it. Their answer was that it was not
-ready, for three reasons:
+Three reviewers who had not written the part about Express, Next.js and Prisma then tried to break it.
+All of them were AI models. The first two wrote 671 small applications for it. Their answer was that it
+was not ready, for three reasons:
 
 - **False "wrong now" on ordinary applications:** a router that a function of the application makes,
   the settings of Next.js, a request to a page instead of a route, a word of SQL inside a text.
@@ -405,10 +405,31 @@ ready, for three reasons:
 - **Small files that took minutes to read.** They had been written to be slow, and nothing said so.
 
 For 350 questions the right answer was known. Most of them were "what happens to somebody who is not
-signed in?". The audit got 177 of them wrong before the repairs and gets 22 wrong now. Of these 22,
-most are rows whose owner nobody checks while the audit says nothing. None is a false "wrong now".
-The questions have been used for the repairs, so the number says what was repaired, and not how the
-audit does on code that it has not seen.
+signed in?". The audit got 177 of them wrong before the repairs and gets 23 wrong now. Most of the 23
+are rows whose owner nobody checks while the audit says nothing. None is a false "wrong now".
+
+The third reviewer came after these repairs, wrote 321 more applications, and also said no. The audit got
+165 of them wrong. It stated 147 things as facts that were not true, and it said nothing about 43 routes
+that were open to everybody. So the first repairs had removed what two reviewers had found, and not the
+reasons behind it. These were the reasons, and what was done:
+
+- **It guessed who checks the caller of a Python route from names and single lines.** It now follows the
+  code of a check, step by step, the way it goes for somebody who sends nothing, and for somebody who
+  sends a token that they made up.
+- **It took a table for complete when a part of it stood somewhere else:** in a mixin, in a later
+  `ALTER TABLE`, in the base class of a library. It now puts the parts together, and where it cannot read
+  one of them it says "unclear".
+- **It said that a request goes nowhere although it had not read every route.** Routes that a call
+  registers are read now. If the address of a route is not written in the source, no request is called wrong.
+
+During these repairs we wrote 215 small applications of our own. The audit, as the third reviewer had seen it,
+got 102 of them wrong, also with mistakes that no reviewer had named, such as the address of a
+router that belongs to a class.
+
+All 321 and all 215 come out right now, and most of our 215 are tests in this repository. But all of them
+have been used for the repairs, as the 350 questions have. So these numbers say what was repaired, and not
+how the audit does on code that it has not seen. Every round has found mistakes that the round before had
+not, and the next one will too. Read a finding as something for a person to check.
 
 ## What these trials do not show
 

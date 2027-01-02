@@ -357,7 +357,6 @@ TAKES_ANY = "@app.post('/orders')\ndef create(order: dict, user=Depends(current_
     # The handler stops a stranger itself.
     (ASKS_ONLY + TAKES_ANY.replace("    db.add", "    if not user:\n        raise HTTPException(401)\n    db.add"), False),
     (ASKS_ONLY + TAKES_ANY.replace("**order", "**order, made_by=user.id"), False),
-    (ASKS_ONLY + "def save(order, user): ...\n" + TAKES_ANY.replace("db.add(Order(**order))", "save(order, user)"), False),
     # The check refuses, or something that it asks does.
     (ASKS_ONLY.replace("return None", "raise HTTPException(401)") + TAKES_ANY, False),
     (ASKS_ONLY.replace("    try:\n        return", "    return").replace("    except InvalidToken:\n        return None\n", "") + TAKES_ANY, False),
@@ -372,6 +371,14 @@ def test_a_check_that_hands_back_nothing_for_a_stranger_is_no_access_check(tmp_p
              if f.title == "POST /orders changes data and shows no access check"]
     assert bool(found) == open_to_all
     assert not found or "`current_user` stands in front of it, but it lets callers through who are not signed in" in found[0].detail
+
+
+def test_a_handler_that_hands_the_empty_name_on_to_code_that_nobody_can_see(tmp_path):
+    """save(order, user) may refuse it, or not. So a person has to look, and the finding says where."""
+    (tmp_path / "app.py").write_text("from fastapi import Depends, FastAPI\nfrom shop_library import save\n\napp = FastAPI()\n" + ASKS_ONLY
+                                     + TAKES_ANY.replace("db.add(Order(**order))", "save(order, user)"))
+    (found,) = [f for f in app_audit.audit(app_audit.build_model(str(tmp_path))).findings if f.title == "POST /orders changes data and shows no access check"]
+    assert found.group == "likely" and "Whether the code of `create` turns them away, this audit cannot tell" in found.detail
 
 
 def test_an_application_with_thousands_of_routes_is_read_in_seconds(tmp_path):

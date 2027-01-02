@@ -212,6 +212,50 @@ def test_a_wrapper_of_a_library_is_judged_by_its_name(stranger, made, happens):
                                                 "  await db.order.deleteMany();\n  return new Response('');\n});\n"}) == happens
 
 
+# ── Who is calling, and what the caller wrote ─────────────────────────────────
+
+FIND = "const user = await User.findById(WHERE);\n  if (!user) return res.status(404).end();\n  KEEP = user;\n  next();"
+FOUND = "async (req, res) => { await db.query('DELETE FROM orders WHERE id = $1', [KEEP.id]); res.end(); }"
+
+
+@pytest.mark.parametrize("inside, handler, refused", [
+    # The one whose id stands in the address is not the one who calls.
+    (FIND.replace("WHERE", "req.params.userId").replace("KEEP", "req.targetUser"), FOUND.replace("KEEP", "req.targetUser"), False),
+    (FIND.replace("WHERE", "req.body.userId").replace("KEEP", "req.user"), FOUND.replace("KEEP", "req.user"), False),
+    (FIND.replace("WHERE", "req.session.userId").replace("KEEP", "req.user"), FOUND.replace("KEEP", "req.user"), True),       # nobody is found for a stranger
+    (FIND.replace("WHERE", "req.session.userId").replace("KEEP", "req.user").replace("404", "401"), FOUND.replace("KEEP", "req.user"), True),
+    ("const { customerId } = req.body;\n  if (!customerId) return res.status(403).end();\n  next();", DROP, False),
+    ("if (!req.session.cart) return res.redirect('/shop');\n  next();", DROP, False),
+    ("if (!req.get('X-Requested-With')) return res.status(400).end();\n  next();", DROP, False),
+    ("if (req.get('X-API-Key') !== process.env.KEY) return res.status(401).end();\n  next();", DROP, True),
+    ("if (!(await captcha.verify(req.body.captchaToken))) return res.status(400).end();\n  next();", DROP, False),
+])
+def test_somebody_who_is_named_in_a_request_is_not_the_caller(stranger, inside, handler, refused):
+    says = stranger({"app.js": f"const app = require('express')();\nasync function first(req, res, next) {{\n  {inside}\n}}\napp.delete('/orders/:userId', first, {handler});\n"})
+    assert (says == "refused") is refused
+
+
+def test_a_function_that_is_named_for_a_check_has_to_know_who_calls(stranger):
+    """ensureCustomerExists() looks up the customer of an order."""
+    helper = "async function ensureCustomerExists(id) { const one = await Customer.findById(id); if (!one) throw new NotFound(); }\n"
+    handler = "async (req, res) => { await ensureCustomerExists(req.body.customerId); await db.query('DELETE FROM orders WHERE id = $1', [req.params.id]); res.end(); }"
+    assert stranger({"app.js": f"const app = require('express')();\n{helper}app.delete('/orders/:id', {handler});\n"}) == "let in"
+
+
+@pytest.mark.parametrize("code, says", [
+    ("req.user", True), ("req.session.userId", True), ("ctx.state.user", True), ("event.locals.user", True), ("req.headers['x-api-key']", True), ("req.get('Authorization')", True),
+    ("cookies().get('sid')", True), ("(await cookies()).get('token')", True), ("req.cookies.jwt", True),
+    ("req.session.cart", False), ("req.session.csrfToken", False), ("req.headers['accept-language']", False), ("req.get('User-Agent')", False), ("cookies().get('theme')", False),
+    ("req.body.user", False), ("req.params.id", False), ("req.targetUser = user", False)])
+def test_what_says_who_is_calling(code, says):
+    assert js_access.says_who(code) is says
+
+
+def test_where_a_name_comes_from():
+    his, written = js_access.origins("const { userId } = getAuth(req);\nconst { orderId, token } = req.body;\nconst order = await find(orderId);\nconst mine = await find(userId);\nconst page = 3;\n")
+    assert his == {"userId", "token", "mine"} and written == {"orderId", "order"}
+
+
 # ── Small parts ───────────────────────────────────────────────────────────────
 
 

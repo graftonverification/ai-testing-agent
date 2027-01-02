@@ -299,6 +299,12 @@ JavaScript and TypeScript backends are read as text: routers, route files and he
 `js_frameworks.py`, who checks the caller in `js_access.py`, Prisma calls and SQL strings in
 `js_data_access.py`. Query builders are not read.
 
+Python is read as code: routes that a call registers or a class answers in `py_routes.py`, and who
+checks the caller in `py_access.py`, which follows the code of a check the way it goes for somebody
+who sends nothing, and for somebody who sends a token that they made up. `db_tables.py` reads the
+tables: SQL with its later changes, SQLAlchemy and SQLModel. The tables of TypeORM, Sequelize,
+Django and peewee are not read.
+
 ## One report (built)
 
 `python cli.py full-report` puts the results of `audit`, `browse`, `trace` and `validate`

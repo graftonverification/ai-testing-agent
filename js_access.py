@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import functools
 import re
-from typing import Callable, Dict, Iterable, List, NamedTuple, Optional, Set, Tuple
+from typing import Callable, Dict, FrozenSet, Iterable, List, NamedTuple, Optional, Set, Tuple
 
 import data_access
 import js_data_access
@@ -33,7 +33,8 @@ _WORDS = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+")
 _MAKES = set("create set sign generate issue make new delete destroy clear revoke invalidate hash send save store insert add update encode "
              "encrypt log logout login register refresh request write build render use init initialize reset assign grant remove end start "
              "count list map format connect".split())
-_NOT_A_CHECK = set("optional maybe anonymous public storage limit limiter provider config options error csrf xsrf".split())
+_NOT_A_CHECK = set("optional maybe anonymous public storage limit limiter provider config options error csrf xsrf captcha recaptcha hcaptcha "
+                   "turnstile idempotency idempotent exists exist".split())
 _THE_CALLER = set("auth authenticate authenticated authentication authorize authorise authorized authorised authorization authorisation session "
                   "jwt guard protect protected".split())
 _WHO = set("identity principal claims bearer".split())               # getIdentity(), and not emailIdentity()
@@ -70,6 +71,8 @@ def asks_who_calls(name: str, arguments: str = "") -> bool:
     if not last or last[0] in _MAKES or said & _NOT_A_CHECK or last in (["decode"], ["jwt", "decode"], ["decode", "jwt"]):
         return False                                              # jwt.decode() reads a token, and never looks whether it is a real one
     words, first = set(last), last[0]
+    if last == ["with", "session"] and len(parts) > 1:
+        return False                                              # client.withSession() of a database
     if last == ["session"] and len(parts) > 1 and not _OF_A_REQUEST.fullmatch(name.rpartition(".")[0].rstrip("?")) and not set(parts[-2]) & _THE_CALLER:
         return False                                              # driver.session() of a database
     if words & _THE_CALLER and last[-1] not in _A_SETTING or any(part in (["auth"], ["jwt"]) for part in parts[:-1]) \
@@ -102,9 +105,12 @@ _REFUSES = re.compile(r"\b(?:status|sendStatus|code|statusCode|writeHead)\s*[(:=
 _A_RIGHT = re.compile(r"403|forbidden|denied", re.IGNORECASE)
 # What another function or server said: if (error.message === 'Unauthorized'), if (e instanceof AuthError), if (response.status === 401).
 _OF_ANOTHER_ANSWER = re.compile(r"\b(?:e|err|error|ex|exception|res|resp|response|result|upstream)\s*(?:\??\.\s*(?:response\s*\??\.\s*)?(?:status|statusCode|code|message|name|type)\b|\binstanceof\b)")
+# What is asked of headers or cookies: .get('sid'), .sid, ['x-api-key'], .get(NAME).
+_ASKED = (r"(?:\s*(?:\??\.\s*get\s*\(|(?:\?\.)?\[|\()\s*(?:['\"](?P<named>[^'\"]+)|(?P<stands>[A-Za-z_$][\w$.]*))|\s*\??\.\s*(?!get\b|entries\b|forEach\b)(?P<prop>[\w$]+))?")
 # What a request says about its caller: req.user, req.session.userId, c.get('user'), ctx.state.user, req.headers.authorization.
 _REQUEST = r"(?:req|request|ctx|context|c)"
-_STATE = (r"(?<![\w$.])(?:" + _REQUEST + r"\s*\??\.\s*(?:\w*(?:user|session|auth|account)\w*|state\s*\??\.\s*\w*(?:user|session|auth|account)\w*"
+_OF_NO_CALLER = r"cart|basket|wish|csrf|xsrf|captcha|turnstile|idempoten|lang|locale|theme|flash|agent|views|visits|draft|returnto|redirect"
+_STATE = (r"(?<![\w$.])(?:" + _REQUEST + r"\s*\??\.\s*(?:\w*(?:user|session|auth|account)\w*(?![\w$])(?!\s*(?:\??\.|\[\s*['\"])\s*\w*(?:" + _OF_NO_CALLER + r"))|state\s*\??\.\s*\w*(?:user|session|auth|account)\w*"
           r"|(?:signedC|c)ookies\b|headers\s*\??\.\s*authorization|get\(\s*['\"]\w*(?:user|session|auth|account|jwtPayload)\w*['\"]\s*\))"
           r"|res\s*\.\s*locals\s*\??\.\s*\w*(?:user|session|auth|account)\w*)")
 _KEPT = re.compile(r"\b(?:const|let|var)\s+(" + _NAME + r"|\{[^{}=;]*\})\s*(?::[^=;]{0,100})?=\s*(?:" + _STATE + r"|(?P<whole>" + _REQUEST + r"|res\s*\.\s*locals)\s*(?=[;\n]))", re.IGNORECASE)
@@ -115,7 +121,100 @@ _READS_A_SECRET = re.compile(
     r"|\bcookies\b\s*(?:\(\s*\)\s*\)?)?\s*\??\.\s*get\s*\(\s*['\"`][^'\"`]*(?:session|token|auth)", re.IGNORECASE)
 
 
+# The same, wherever it is asked for, with the name of what is asked: event.locals.user, req.headers['x-api-key'], cookies().get('sid').
+_HIS = re.compile(
+    r"(?<![\w$.])(?:(?:" + _REQUEST + r"|event|socket|locals|state|res\s*\.\s*locals)\s*(?:\??\.\s*(?:req|request|raw|node|requestContext|handshake|context|locals|state)\s*)*"
+    r"(?:\??\.\s*(?P<part>\w*(?:user|session|auth|account|jwt|principal|identity|claims|caller|oidc)\w*)(?![\w$])(?!\s*=[^=])(?:\s*(?:\??\.|(?:\?\.)?\[\s*['\"])\s*(?P<key>[\w$-]+))?"
+    r"|\??\.\s*(?:headers?|cookies?|signedCookies)\b(?!\s*=[^=])" + _ASKED + r"|\??\.\s*get\s*\(\s*['\"](?P<got>[^'\"]+))"
+    r"|(?:cookies|headers)(?:\s*\(\s*\)\s*\)?|(?=\s*(?:\??\.|(?:\?\.)?\[)))" + _ASKED.replace("<", "<its_") + r")|\bgetStore\s*\(", re.IGNORECASE)
+_WHO_KEY = re.compile(r"auth|token|secret|signature|hmac|user|session|jwt|account|principal|identity|claims|member|login|api[-_]?key|cookie|(?:^|[-_.])(?:sid|uid|sub|key)(?:$|[-_])", re.IGNORECASE)
+_A_SECRET_NAME = re.compile(r"token|secret|signature|hmac|jwt|api_?key|bearer|credential", re.IGNORECASE)
+# What he writes into the address or the body of a request.
+_FROM_A_FORM = re.compile(r"(?<![\w$.])(?:" + _REQUEST + r"|event)\s*\??\.\s*(?:(?:req|request)\s*\??\.\s*)?(?:body|params?|query|queries|json|formData|parseBody|valid|url|nextUrl|files?)\b"
+                          r"|(?<![\w$.])(?:body|params|query|searchParams|input|payload|formData)\b")
+_GETS_A_VALUE = re.compile(r"\b(?:const|let|var)\s+(" + _NAME + r"|\{[^{}=;]*\}|\[[^\[\]=;]*\])\s*(?::[^=;\n]{0,100})?=(?![=>])\s*")
+_THE_WHOLE_REQUEST = re.compile(r"(?<![\w$.])(?:" + _REQUEST + r"|event|headers|cookies|session|socket)(?![\w$])(?!\s*\??[.\[(:])")
+_TEXTS = re.compile(r"(['\"`])(?:(?!\1)[^\\]|\\.)*\1")
+MOST_NAMES, MOST_OF_A_VALUE = 1_000, 600
+
 MOST_IN_A_CONDITION = 4_000
+
+
+def says_who(text: str) -> bool:
+    """Whether code asks a request for something that says who is calling: req.user, req.get('X-API-Key'), and not req.session.cart."""
+    for m in _HIS.finditer(text):
+        found = m.groupdict()
+        asked = found["named"] or found["its_named"] or found["got"] or found["prop"] or found["its_prop"] or ""
+        words = " ".join(found[name] or "" for name in ("part", "key", "stands", "its_stands"))
+        if not re.search(_OF_NO_CALLER, words + asked, re.IGNORECASE) and (not asked or _WHO_KEY.search(asked)):
+            return True
+    return False
+
+
+@functools.lru_cache(maxsize=512)
+def origins(code: str) -> Tuple[FrozenSet[str], FrozenSet[str]]:
+    """The names in some code for what a request says about its caller, and for what anybody may write into a request:
+    const { userId } = getAuth(req), and const { userId } = req.body."""
+    his: Set[str] = set()
+    written: Set[str] = set()
+    for count, m in enumerate(_GETS_A_VALUE.finditer(code)):
+        if count > MOST_NAMES:
+            break
+        value = expression_from(code[m.end():m.end() + MOST_OF_A_VALUE], 0)
+        said = set(re.findall(r"(?<![\w$.])" + _NAME, _TEXTS.sub("''", value)))
+        names = _names_in(m.group(1))
+        if said & his or says_who(value) or any(asks_who_calls(c.group(1).replace("?", ""), shapes._balanced(value, c.end() - 1)[1:-1]) for c in _CALLED.finditer(value)):
+            his.update(names)
+        elif said & written or _FROM_A_FORM.search(value):
+            his.update(name for name in names if _A_SECRET_NAME.search(name))                     # const { token } = req.body
+            written.update(name for name in names if not _A_SECRET_NAME.search(name))
+    return frozenset(his), frozenset(written - his)
+
+
+def _looks_at_him(code: str, index: js_data_access.FunctionIndex, seen: Optional[Set[str]] = None) -> bool:
+    """Whether a function of the application reads anything that says who is calling, by itself or in what it calls."""
+    seen = set() if seen is None else seen
+    if says_who(code):
+        return True
+    for m in _CALLED.finditer(code):
+        name = m.group(1).replace("?", "")
+        last = name.rpartition(".")[2]
+        there = index.get(last, []) if last not in _TOO_COMMON else []
+        if len(there) != 1:
+            given = shapes._balanced(code, m.end() - 1)
+            if asks_who_calls(name, given[1:-1]) or last not in _TOO_COMMON and _THE_WHOLE_REQUEST.search(given):
+                return True
+        elif last not in seen and len(seen) < 60:
+            seen.add(last)
+            if _looks_at_him(there[0][1], index, seen):
+                return True
+    return False
+
+
+def _may_know_him(name: str, given: str, code: str, index: js_data_access.FunctionIndex) -> bool:
+    """Whether a function that is named for a check can know who is calling: it is of a library, or it is given something that
+    says it, or it reads that by itself. ensureCustomerExists(req.body.customerId) does not."""
+    last = name.rpartition(".")[2]
+    there = index.get(last, []) if last not in _TOO_COMMON else []
+    if len(there) != 1:
+        return True
+    said = set(re.findall(r"(?<![\w$.])" + _NAME, _TEXTS.sub("''", given)))
+    return (says_who(given) or _THE_WHOLE_REQUEST.search(given) is not None or bool(said & origins(code)[0]) or _A_SECRET_NAME.search(given) is not None
+            or _looks_at_him(there[0][1], index))
+
+
+def _filled(code: str) -> Tuple[str, ...]:
+    """What a function puts into the request: user of req.user = user. Not what it looked up with the address or the body of the
+    request: req.targetUser = await User.findById(req.params.userId) is not who is calling."""
+    his, written = origins(code)
+    found = []
+    for m in _FILLS_IN.finditer(code):
+        value = expression_from(code[m.end():m.end() + MOST_OF_A_VALUE].lstrip(" ,"), 0)
+        said = set(re.findall(r"(?<![\w$.])" + _NAME, _TEXTS.sub("''", value)))
+        if not (said & written or _FROM_A_FORM.search(value)) or said & his or says_who(value) or any(
+                asks_who_calls(c.group(1).replace("?", ""), shapes._balanced(value, c.end() - 1)[1:-1]) for c in _CALLED.finditer(value)):
+            found.append(m.group(1) or m.group(2))
+    return tuple(dict.fromkeys(found))
 
 
 class _If(NamedTuple):
@@ -203,6 +302,15 @@ def _lacks(asked: str, kept: Iterable[str] = ()) -> bool:
     return re.search(r"!\s*\(?\s*(?:" + known + r")|(?:" + known + r")[\w$.?]*\s*={2,3}\s*(?:null|undefined|false|['\"]{2})", asked, re.IGNORECASE) is not None
 
 
+def _about_what_he_wrote(asked: str, code: str) -> bool:
+    """Whether a condition only looks at what stands in the address or the body, and at what was found with it: if (!user) return
+    res.status(401), when `user` was looked up with the e-mail address of a form."""
+    his, written = origins(code)
+    said = set(re.findall(r"(?<![\w$.])" + _NAME, _TEXTS.sub("''", asked)))
+    return bool(said & written) and not said & his and not says_who(asked) and not any(
+        asks_who_calls(m.group(1).replace("?", ""), shapes._balanced(asked, m.end() - 1)[1:-1]) for m in _CALLED.finditer(asked))
+
+
 def _refuses(code: str, leaving: bool = True) -> bool:
     """Whether code turns somebody away because of who is calling: it answers 401, or 403 under a condition about the caller,
     or it leaves when req.user is missing. Not when an order was shipped, and not when another server said 401. With `leaving`
@@ -211,7 +319,8 @@ def _refuses(code: str, leaving: bool = True) -> bool:
     for m in _REFUSES.finditer(code):
         before = [c for c in conditions if c.at < m.start() < c.end + 200]
         asked = (before[-1].asked if before else "") + code[max(code.rfind(";", 0, m.start()), code.rfind("{", 0, m.start()), code.rfind("}", 0, m.start())) + 1:m.start()]
-        if not _OF_ANOTHER_ANSWER.search(asked) and (not _A_RIGHT.search(m.group()) or not before or _ABOUT_THE_CALLER.search(asked)):
+        if not _OF_ANOTHER_ANSWER.search(asked) and (not _A_RIGHT.search(m.group()) or not before or _ABOUT_THE_CALLER.search(asked)) \
+                and not (before and _about_what_he_wrote(asked, code)):
             return True
     if not leaving:
         return False
@@ -356,7 +465,8 @@ def checks_inside(code: str, index: js_data_access.FunctionIndex, depth: int = 2
         called.append(name)
         # A function deeper down compares secrets for other reasons too, as one that asks whether a proxy can be trusted.
         if name not in found and not (depth < 2 and name.endswith("timingSafeEqual")) \
-                and (asks_who_calls(name, _first_given(code, m.end() - 1)) or depth == 2 and _tells_who(name, index)):
+                and (asks_who_calls(name, _first_given(code, m.end() - 1)) and _may_know_him(name, shapes._balanced(code, m.end() - 1), code, index)
+                     or depth == 2 and _tells_who(name, index)):
             found.append(name)
     clean, rest, at = without_logs(code), [], 0
     for start in sorted(ignored):                                 # what is only given to a check whose answer nobody looks at
@@ -513,7 +623,6 @@ def _may_fail(code: str, index: js_data_access.FunctionIndex, depth: int) -> int
     return DOES if fails else worst
 
 
-_TEXTS = re.compile(r"(['\"`])(?:(?!\1)[^\\]|\\.)*\1")
 # await answer.json() reads what another server said, and res.status(401); alone sends nothing.
 _NO_END = re.compile(r"\bawait\s+[\w$.]+\.\s*(?:json|text)\(\s*\)|\b(?:res|reply)\s*\.\s*status\(\s*\d+\s*\)\s*(?=[;}\n]|\Z)(?!\s*\.)")
 
@@ -774,7 +883,7 @@ class Checks:
         body, called = _given_next(code), name or "a function in place"
         asks = checks_inside(body or code, self.index)
         named = bool(name) and self.named_a_check(name)
-        fills = tuple(dict.fromkeys(a or b for a, b in _FILLS_IN.findall(code)))
+        fills = _filled(code)
         asks_about = any(asks_who_calls(m.group(1).replace("?", ""), shapes._balanced(code, m.end() - 1)[1:-1]) for m in _CALLED.finditer(code))
         away = turns_strangers_away(body, self.index) if body else MAY
         if away == CANNOT:
@@ -787,7 +896,7 @@ class Checks:
         if _READS_ONLY.search(code) and not _LOOKS_IT_UP.search(code):
             return Verdict(IDLE, called, (), "it reads a token without checking its signature, so that anybody can write one")
         refuses = away == DOES or bool(_MAY_REFUSE.search(code)) or _refuses(code) or bool(_ENDS_A_REQUEST.search(body))
-        if asks and (named and not only_fills_in(name) or refuses or not name) or refuses and named and not only_fills_in(name) and _ABOUT_THE_CALLER.search(code):
+        if asks and (named and not only_fills_in(name) or refuses or not name) or refuses and named and not only_fills_in(name) and _looks_at_him(code, self.index):
             return Verdict(GUARD, name or "a check in place")
         if body and any(_ABOUT_THE_CALLER.search(filled) for filled in fills):
             return Verdict(PERHAPS, called, fills)                # req.user = await userOf(req.cookies.sid): who knows what comes back
@@ -818,6 +927,8 @@ def unsure(code: str, index: js_data_access.FunctionIndex) -> str:
         given = [part.strip() for part in shapes.arguments_of(code, m.end() - 1)]
         if last in ("async", "function"):                         # async (request) => {...} calls nothing
             continue
+        if asks_who_calls(m.group(1).replace("?", ""), ", ".join(given)) and not _may_know_him(m.group(1), ", ".join(given), code, index):
+            return f"`{m.group(1)}`"                              # ensureCustomer(customerId)
         if last not in index and not asks_who_calls(m.group(1)) and any(re.fullmatch(_REQUEST, part) for part in given) and last not in ("next", "json", "log"):
             return f"`{m.group(1)}({', '.join(given)[:40]})`"
     return "its own code, which refuses some requests," if _MAY_REFUSE.search(code) or _REFUSES.search(code) else ""

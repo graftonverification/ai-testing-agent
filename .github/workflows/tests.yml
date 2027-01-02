@@ -73,6 +73,10 @@ jobs:
             test_js_frameworks.py \
             test_js_access.py \
             test_python_access.py \
+            test_python_routes.py \
+            test_fastapi_contracts.py \
+            test_db_tables.py \
+            test_where_requests_go.py \
             test_frontend_requests.py \
             test_changes_in_real_code.py \
             test_given_files.py \
